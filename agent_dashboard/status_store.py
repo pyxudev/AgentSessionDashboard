@@ -1,12 +1,15 @@
-"""手動で設定するプロジェクトステータスの保存。"""
+"""手動で選んだプロジェクトステータスの保存。自動判定の結果は保存しない。"""
 
 from __future__ import annotations
 
 import json
 import os
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+from .sources import parse_timestamp
 
 STATUSES = {
     "consulting": "コンサル中",
@@ -16,8 +19,16 @@ STATUSES = {
     "on-hold": "保留中",
     "completed": "完了済み",
 }
-UNSET = "unset"
+UNSET = "unset"  # 手動の設定がない、または記録がなく判定できない
 UNSET_LABEL = "未設定"
+AUTOMATIC_LABEL = "自動"
+CLEARING_WORDS = (UNSET, UNSET_LABEL, "auto", AUTOMATIC_LABEL)
+
+
+@dataclass(frozen=True)
+class ManualStatus:
+    status: str
+    since: float = 0  # 選んだ時刻。記録がなければ 0
 
 
 class StatusError(Exception):
@@ -30,13 +41,15 @@ def label(status: str) -> str:
 
 def parse_status(text: str) -> str:
     wanted = text.strip().lower()
-    for key, name in {**STATUSES, UNSET: UNSET_LABEL}.items():
+    if wanted in CLEARING_WORDS:
+        return UNSET
+    for key, name in STATUSES.items():
         if wanted in (key, name, name.removesuffix("中")):
             return key
     choices = "、".join(f"{name} ({key})" for key, name in STATUSES.items())
     raise StatusError(
         f"ステータス「{text}」は使えません。次から選んでください: "
-        f"{choices}。解除は {UNSET_LABEL} ({UNSET})"
+        f"{choices}。自動判定に戻すには {AUTOMATIC_LABEL} (auto)"
     )
 
 
@@ -50,9 +63,12 @@ class StatusStore:
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def load(self) -> dict[str, str]:
-        """プロジェクトのパス → ステータスのキー。"""
-        return {path: entry["status"] for path, entry in self._read().items()}
+    def load(self) -> dict[str, ManualStatus]:
+        """プロジェクトのパス → 手動で選んだステータス。"""
+        return {
+            path: ManualStatus(entry["status"], parse_timestamp(entry.get("updated_at")))
+            for path, entry in self._read().items()
+        }
 
     def set(self, project: str, status: str) -> None:
         entries = self._read()

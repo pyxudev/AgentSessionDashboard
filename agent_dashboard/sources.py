@@ -20,6 +20,13 @@ CONTEXT_USAGE_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
+NOTICE_TEXTS = {
+    "unreadable": "{path} を読めないため無視しました ({detail})",
+    "bad_lines": "{path} の {detail} 行は JSON として読めず、除外しました",
+    "missing_home": "{path} がありません。CLAUDE_CONFIG_DIR で場所を指定できます",
+}
+EDIT_TOOLS = ("Edit", "MultiEdit", "NotebookEdit", "Write")
+SUBAGENT_TAIL_BYTES = 256 * 1024
 # 件数・容量の大半を占め、集計に使わない行。JSON を解析せずに読み飛ばす。
 SKIPPED_LINE_PREFIXES = (
     b'{"type":"api-request',
@@ -58,13 +65,29 @@ def as_number(value: Any) -> float:
     return value if is_number else 0
 
 
-def read_json(path: Path, warnings: list[str]) -> dict:
+@dataclass
+class Notice:
+    """読み取り時の警告。Web 画面が翻訳できるよう、文章ではなく種類で持つ。"""
+
+    code: str
+    path: str
+    detail: str = ""
+
+    def __str__(self) -> str:
+        return NOTICE_TEXTS[self.code].format(path=self.path, detail=self.detail)
+
+
+def unreadable(path: Path, error: Exception) -> Notice:
+    return Notice("unreadable", str(path), type(error).__name__)
+
+
+def read_json(path: Path, warnings: list[Notice]) -> dict:
     try:
         return as_dict(json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}  # 一覧取得から読み取りまでの間にセッションが終了した
     except (OSError, ValueError) as error:
-        warnings.append(f"{path} を読めないため無視しました ({type(error).__name__})")
+        warnings.append(unreadable(path, error))
         return {}
 
 
@@ -73,6 +96,14 @@ def parse_timestamp(value: Any) -> float:
         return datetime.fromisoformat(as_text(value)).timestamp()
     except ValueError:
         return 0
+
+
+def describe_action(block: dict) -> str:
+    """ツール呼び出しを短い説明にする。引数の本文は秘密を含み得るので使わない。"""
+    args = as_dict(block.get("input"))
+    name = as_text(block.get("name")).rpartition("__")[2]
+    detail = as_text(args.get("description")) or Path(as_text(args.get("file_path"))).name
+    return f"{name}: {detail}" if detail else name
 
 
 @dataclass
@@ -182,7 +213,9 @@ class Transcript:
         self.entrypoint = ""
         self.context_tokens = 0
         self.compactions = 0
+        self.last_action = ""
         self.last_activity = 0.0
+        self.last_edit = 0.0
         self.last_cwd = ""
         self._launch_cwd = ""
         self.bad_lines = 0
@@ -215,7 +248,9 @@ class Transcript:
         self._note_common(row)
         kind = row.get("type")
         if kind == "assistant":
-            self._note_assistant(as_dict(row.get("message")))
+            self._note_assistant(
+                as_dict(row.get("message")), parse_timestamp(row.get("timestamp"))
+            )
         elif kind == "custom-title":
             self.title = as_text(row.get("customTitle")) or self.title
         elif kind == "relocated":
@@ -242,7 +277,7 @@ class Transcript:
         if re.sub(r"[^A-Za-z0-9]", "-", cwd) == self.path.parent.name:
             self._launch_cwd = cwd
 
-    def _note_assistant(self, message: dict) -> None:
+    def _note_assistant(self, message: dict, timestamp: float) -> None:
         usage = as_dict(message.get("usage"))
         tokens = int(sum(as_number(usage.get(key)) for key in CONTEXT_USAGE_KEYS))
         if tokens:  # API エラー時の合成メッセージは 0 なので採用しない
@@ -250,7 +285,16 @@ class Transcript:
             self.model = as_text(message.get("model")) or self.model
         for block in map(as_dict, as_list(message.get("content"))):
             if block.get("type") == "tool_use":
-                self.plan.apply(as_text(block.get("name")), as_dict(block.get("input")))
+                self.last_action = describe_action(block)
+                name, args = as_text(block.get("name")), as_dict(block.get("input"))
+                self.plan.apply(name, args)
+                if name in EDIT_TOOLS and self._is_project_file(args):
+                    self.last_edit = max(self.last_edit, timestamp)
+
+    def _is_project_file(self, args: dict) -> bool:
+        """メモや一時ファイルなど、プロジェクトの外への書き込みを除く。"""
+        path = as_text(args.get("file_path")) or as_text(args.get("notebook_path"))
+        return bool(self.cwd) and Path(path).is_relative_to(self.cwd)
 
 
 @dataclass
@@ -258,18 +302,46 @@ class Subagent:
     kind: str
     description: str
     finished: bool
+    last_activity: float = 0
+    last_action: str = ""
 
 
-def read_subagents(transcript: Path, warnings: list[str]) -> list[Subagent]:
+def read_last_action(path: Path) -> str:
+    """記録の末尾だけを読み、最後のツール呼び出しを返す。"""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - SUBAGENT_TAIL_BYTES))
+        lines = stream.read().splitlines()
+    for line in reversed(lines):
+        try:
+            row = as_dict(json.loads(line))
+        except ValueError:
+            continue  # 切り出しの先頭や、書き込み途中の行
+        for block in map(as_dict, as_list(as_dict(row.get("message")).get("content"))):
+            if block.get("type") == "tool_use":
+                return describe_action(block)
+    return ""
+
+
+def read_subagents(transcript: Path, warnings: list[Notice]) -> list[Subagent]:
     folder = transcript.with_suffix("") / "subagents"
     agents = []
     for path in sorted(folder.rglob("agent-*.meta.json")):
         meta = read_json(path, warnings)
+        finished = meta.get("finished") is True
+        log = path.with_name(path.name.removesuffix(".meta.json") + ".jsonl")
+        try:
+            last_activity = log.stat().st_mtime
+            last_action = "" if finished else read_last_action(log)
+        except OSError:  # 起動直後で、記録がまだ作られていない
+            last_activity, last_action = path.stat().st_mtime, ""
         agents.append(
             Subagent(
-                kind=as_text(meta.get("agentType")) or "不明",
+                kind=as_text(meta.get("agentType")),
                 description=as_text(meta.get("description")),
-                finished=meta.get("finished") is True,
+                finished=finished,
+                last_activity=last_activity,
+                last_action=last_action,
             )
         )
     return agents
@@ -283,6 +355,7 @@ class LiveProcess:
     name: str
     entrypoint: str
     waiting_for: str
+    started_at: float
     updated_at: float
     verified: bool  # False: 別の PID 名前空間のため生存確認ができない
 
@@ -310,7 +383,7 @@ def process_is_alive(pid: int, start_time: str, domain: str) -> bool | None:
     return not start_time or actual_start == start_time
 
 
-def read_live_processes(home: Path, warnings: list[str]) -> dict[str, LiveProcess]:
+def read_live_processes(home: Path, warnings: list[Notice]) -> dict[str, LiveProcess]:
     live: dict[str, LiveProcess] = {}
     # 同じフォルダーの *.key は接続用トークンなので、対象は *.json に限る。
     for path in sorted((home / "sessions").glob("*.json")):
@@ -331,6 +404,7 @@ def read_live_processes(home: Path, warnings: list[str]) -> dict[str, LiveProces
             name=as_text(row.get("name")),
             entrypoint=as_text(row.get("entrypoint")),
             waiting_for=as_text(row.get("waitingFor")),
+            started_at=as_number(row.get("startedAt")) / 1000,
             updated_at=as_number(row.get("statusUpdatedAt")) / 1000,
             verified=alive is True,
         )
@@ -354,7 +428,7 @@ class DesktopSession:
     prior_ids: list[str] = field(default_factory=list)
 
 
-def read_desktop_sessions(home: Path, warnings: list[str]) -> list[DesktopSession]:
+def read_desktop_sessions(home: Path, warnings: list[Notice]) -> list[DesktopSession]:
     sessions = []
     for path in sorted((home / "claude-code-sessions").rglob("local_*.json")):
         row = read_json(path, warnings)

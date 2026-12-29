@@ -8,18 +8,18 @@ import os
 import shutil
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from . import sources
+from . import sources, web
 from .model import ARCHIVED, ConfigError, Dashboard, Project, project_root
-from .render import Renderer, project_json
+from .render import Renderer, project_json, status_text
 from .status_store import (
     STATUSES,
     UNSET,
     StatusError,
     StatusStore,
     default_path,
-    label,
     parse_status,
 )
 
@@ -38,6 +38,12 @@ def positive_seconds(text: str) -> float:
     if not 1 <= seconds <= 86400:
         raise argparse.ArgumentTypeError("1〜86400 の秒数を指定してください")
     return seconds
+
+
+def port_number(text: str) -> int:
+    if not text.isdecimal() or not 1024 <= int(text) <= 65535:
+        raise argparse.ArgumentTypeError("1024〜65535 の番号を指定してください")
+    return int(text)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,7 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--json", action="store_true", help="JSON で出力")
     status = commands.add_parser("status", help="ステータスの確認と変更")
     status.add_argument("project", help="名前、名前の一部、またはパス")
-    status.add_argument("value", nargs="?", help="新しいステータス (省略すると現在値)")
+    status.add_argument("value", nargs="?", help="新しいステータス。「自動」で自動判定に戻す (省略すると現在値)")
+    browser = commands.add_parser("web", help="ブラウザー用の画面を起動")
+    browser.add_argument(
+        "--port", type=port_number, help="ポート番号 (省略すると空きを自動で選択)"
+    )
     return parser
 
 
@@ -95,7 +105,9 @@ def filter_projects(
 ) -> list[Project]:
     if status:
         wanted = parse_status(status)
-        projects = [p for p in projects if p.status == wanted]
+        projects = [
+            p for p in projects if (p.automatic if wanted == UNSET else p.status == wanted)
+        ]
     if active:
         projects = [p for p in projects if p.is_active]
     if show_all:
@@ -103,8 +115,8 @@ def filter_projects(
     visible = []
     for project in projects:
         kept = [s for s in project.sessions if s.state != ARCHIVED]
-        if kept or project.status != UNSET:
-            visible.append(Project(project.path, project.name, project.status, kept))
+        if kept or not project.automatic:
+            visible.append(replace(project, sessions=kept))
     return visible
 
 
@@ -161,13 +173,24 @@ def run_status(args: argparse.Namespace, dashboard: Dashboard, store: StatusStor
     new_status = parse_status(args.value) if args.value else None
     project = select_project(dashboard.projects(store.load()), args.project)
     if new_status is None:
-        print(f"{project.name}: {label(project.status)}")
+        print(f"{project.name}: {status_text(project)}")
         return
     store.set(project.path, new_status)
-    print(f"{project.name}: {label(project.status)} → {label(new_status)}")
+    changed = select_project(dashboard.projects(store.load()), project.path)
+    print(f"{project.name}: {status_text(project)} → {status_text(changed)}")
 
 
-COMMANDS = {"list": run_list, "watch": run_watch, "show": run_show, "status": run_status}
+def run_web(args: argparse.Namespace, dashboard: Dashboard, store: StatusStore) -> None:
+    web.serve(args.port, dashboard, store)
+
+
+COMMANDS = {
+    "list": run_list,
+    "watch": run_watch,
+    "show": run_show,
+    "status": run_status,
+    "web": run_web,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     dashboard = Dashboard(sources.claude_home(), sources.desktop_home())
     try:
         COMMANDS[args.command](args, dashboard, StatusStore(default_path()))
-    except (StatusError, SelectionError, ConfigError) as error:
+    except (StatusError, SelectionError, ConfigError, web.PortError) as error:
         print(f"エラー: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

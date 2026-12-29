@@ -4,7 +4,9 @@ from unittest import TestCase, mock
 
 from agent_dashboard import model
 from agent_dashboard.model import Dashboard
-from tests.helpers import FakeHomeTest, assistant
+from agent_dashboard.sources import parse_timestamp
+from agent_dashboard.status_store import ManualStatus
+from tests.helpers import TIME, FakeHomeTest, assistant
 
 ITEMS = {"items": [{"content": "a", "status": "in_progress"}, {"content": "b"}]}
 
@@ -80,8 +82,63 @@ class DashboardTest(FakeHomeTest):
         self.assertEqual(list(self.projects()), ["/w/p"])
 
     def test_project_with_status_is_kept_without_sessions(self):
-        project = self.projects({"/w/q": "on-hold"})["/w/q"]
+        project = self.projects({"/w/q": ManualStatus("on-hold")})["/w/q"]
         self.assertEqual((project.status, project.sessions), ("on-hold", []))
+
+    def status(self, days=0, manual=None, path="/w/p"):
+        """最後の活動から days 日後に見たときの (ステータス, 自動か)。"""
+        now = parse_timestamp(TIME) + days * 86400
+        with mock.patch("agent_dashboard.model.time.time", return_value=now):
+            project = self.projects({path: manual} if manual else {})[path]
+        return project.status, project.automatic
+
+    def write_edit(self, file_path="/w/p/a.py", session="s", tool="Edit"):
+        key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+        self.write_transcript(session, "/w/p", [assistant(5, [(tool, {key: file_path})])])
+
+    def test_status_follows_edits(self):
+        self.write_transcript("s", "/w/p", [assistant(5, [("Read", {"file_path": "/w/p/a.py"})])])
+        self.assertEqual(self.status(), ("consulting", True))
+        for tool in ("Edit", "Write", "NotebookEdit"):
+            with self.subTest(tool):
+                self.write_edit(tool=tool)
+                self.assertEqual(self.status(), ("development", True))
+
+    def test_edits_outside_project_do_not_count(self):
+        for path in ("/tmp/note.md", "/w/p2/a.py", ""):
+            with self.subTest(path):
+                self.write_edit(path)
+                self.assertEqual(self.status(), ("consulting", True))
+
+    def test_idle_project_is_on_hold_after_seven_days(self):
+        self.write_edit()
+        self.assertEqual(self.status(days=6.99), ("development", True))
+        self.assertEqual(self.status(days=7), ("on-hold", True))
+
+    def test_manual_status_wins(self):
+        self.write_edit()
+        for status in ("consulting", "maintenance", "on-hold"):
+            with self.subTest(status):
+                self.assertEqual(self.status(30, ManualStatus(status, 1)), (status, False))
+
+    def test_edit_after_completion_means_modification(self):
+        self.write_edit()
+        edited = parse_timestamp(TIME)
+        before, after = (ManualStatus("completed", edited + n) for n in (-60, 60))
+        self.assertEqual(self.status(manual=before), ("modification", True))
+        self.assertEqual(self.status(7, before), ("on-hold", True))
+        self.assertEqual(self.status(manual=after), ("completed", False))
+        self.assertEqual(self.status(manual=ManualStatus("completed")), ("completed", False))
+
+    def test_edits_before_session_switch_count(self):
+        self.write_edit(session="old")
+        self.write_transcript("new", "/w/p", [])
+        self.write_desktop("new", "/w/p", priorCliSessionIds=["old"])
+        self.assertEqual(self.status(), ("development", True))
+
+    def test_unknown_activity_is_not_judged(self):
+        self.write_desktop("s", "/w/p")
+        self.assertEqual(self.status(), ("unset", True))
 
     def test_unfinished_subagents_count_only_while_working(self):
         path = self.write_transcript("s", "/w/p", [])

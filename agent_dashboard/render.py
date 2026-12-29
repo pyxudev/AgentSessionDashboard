@@ -8,7 +8,8 @@ from pathlib import Path
 
 from . import model
 from .model import Project, Session
-from .status_store import label
+from .sources import Subagent
+from .status_store import AUTOMATIC_LABEL, UNSET, label
 
 STATE_COLORS = {
     model.NEEDS_INPUT: "31",
@@ -78,6 +79,11 @@ def short_path(path: str) -> str:
     return "~" + path[len(home) :] if path.startswith(home + "/") else path
 
 
+def status_text(project: Project) -> str:
+    is_judged = project.automatic and project.status != UNSET
+    return label(project.status) + (f"・{AUTOMATIC_LABEL}" if is_judged else "")
+
+
 def progress_text(session: Session) -> str:
     total = len(session.plan)
     if not total:
@@ -143,10 +149,10 @@ class Renderer:
 
     def _heading(self, project: Project) -> str:
         status = self._paint(
-            f"[{label(project.status)}]", STATUS_COLORS.get(project.status, "90")
+            f"[{status_text(project)}]", STATUS_COLORS.get(project.status, "90")
         )
         name = self._paint(clean(project.name), "1")
-        plain = f"■ {clean(project.name)} [{label(project.status)}]  "
+        plain = f"■ {clean(project.name)} [{status_text(project)}]  "
         location = (
             f"{relative_time(project.last_activity, self.now)}  "
             f"{clean(short_path(project.path))}"
@@ -213,9 +219,9 @@ class Renderer:
         ]
         if session.active_subagents:
             lines += [
-                f"      ↳ {clean(agent.kind)}: {clean(agent.description)}"
+                f"      ↳ {clean(agent.kind) or '不明'}: {clean(agent.description)}"
                 for agent in session.subagents
-                if not agent.finished
+                if session.is_subagent_active(agent)
             ]
         return lines
 
@@ -226,10 +232,25 @@ def iso_time(timestamp: float) -> str | None:
     return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
 
 
+def subagent_json(session: Session, agent: Subagent) -> dict:
+    if session.is_subagent_active(agent):
+        state = "working"
+    else:
+        state = "done" if agent.finished else "interrupted"
+    return {
+        "kind": agent.kind or None,
+        "description": agent.description or None,
+        "state": state,
+        "action": agent.last_action or None,
+        "last_activity": iso_time(agent.last_activity),
+    }
+
+
 def session_json(session: Session) -> dict:
     return {
         "id": session.id,
         "title": session.title,
+        "untitled": session.untitled,
         "source": session.source,
         "state": session.state,
         "state_verified": session.state_verified,
@@ -246,11 +267,13 @@ def session_json(session: Session) -> dict:
             "done": session.plan_done,
             "total": len(session.plan),
             "current": session.current_step or None,
+            "action": session.current_action or None,
             "steps": [{"text": s.text, "status": s.status} for s in session.plan],
         },
         "subagents": {
             "active": session.active_subagents,
             "total": len(session.subagents),
+            "items": [subagent_json(session, agent) for agent in session.subagents],
         },
         "needs_action": session.needs_action or None,
         "summary": session.summary or None,
@@ -260,9 +283,12 @@ def session_json(session: Session) -> dict:
 def project_json(project: Project) -> dict:
     return {
         "name": project.name,
+        # name は同名のプロジェクトを区別するため、親フォルダーが付くことがある。
+        "title": Path(project.path).name or project.path,
         "path": project.path,
         "status": project.status,
         "status_label": label(project.status),
+        "status_automatic": project.automatic,
         "last_activity": iso_time(project.last_activity),
         "sessions": [session_json(session) for session in project.sessions],
     }
