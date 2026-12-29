@@ -39,14 +39,19 @@ class CliTest(FakeHomeTest):
                 self.assertEqual(self.run_cli("status", "alpha", name)[0], 0)
                 self.assertIn(name, self.run_cli("status", "alpha")[1])
 
-    def test_unset_status(self):
+    def test_return_to_automatic_status(self):
+        for word in ("自動", "auto", "未設定", "unset"):
+            with self.subTest(word):
+                self.run_cli("status", "alpha", "保守中")
+                self.assertNotIn("自動", self.run_cli("status", "alpha")[1])
+                self.assertIn("保守中 → 保留中・自動", self.run_cli("status", "alpha", word)[1])
         self.run_cli("status", "alpha", "保守中")
-        self.run_cli("status", "alpha", "未設定")
-        self.assertIn("未設定", self.run_cli("status", "alpha")[1])
+        self.assertEqual(self.names("--status", "自動"), {"beta"})
 
     def test_filters(self):
-        self.run_cli("status", "alpha", "on-hold")
-        self.assertEqual(self.names("--status", "保留中"), {"alpha"})
+        self.run_cli("status", "alpha", "maintenance")
+        self.assertEqual(self.names("--status", "保守中"), {"alpha"})
+        self.assertEqual(self.names("--status", "保留中"), {"beta"})
         self.assertEqual(self.names("--active"), set())
         self.write_live("s2", os.getpid(), cwd="/w/beta")
         self.assertEqual(self.names("--active"), {"beta"})

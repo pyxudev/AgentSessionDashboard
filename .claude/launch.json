@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "asd-web",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["asd", "web"],
+      "port": 8765
+    }
+  ]
+}

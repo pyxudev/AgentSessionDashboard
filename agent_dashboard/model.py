@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import sources
-from .sources import DesktopSession, LiveProcess, PlanStep, Subagent, Transcript
-from .status_store import UNSET
+from .sources import DesktopSession, LiveProcess, Notice, PlanStep, Subagent, Transcript
+from .status_store import UNSET, ManualStatus
 
 WORKING, NEEDS_INPUT, REVIEW, IDLE, DONE, STOPPED, ARCHIVED = (
     "working",
@@ -32,6 +33,9 @@ STATE_LABELS = {
 ACTIVE_STATES = (NEEDS_INPUT, WORKING, REVIEW, IDLE)
 SUMMARY_STATES = {"blocked": NEEDS_INPUT, "review_ready": REVIEW, "completed": DONE}
 
+ON_HOLD_AFTER_DAYS = 7
+
+UNTITLED_PREFIX = "(無題 "
 DEFAULT_CONTEXT_WINDOW = 1_000_000
 HAIKU_CONTEXT_WINDOW = 200_000
 
@@ -58,16 +62,20 @@ class Session:
     title: str
     source: str
     state: str
+    untitled: bool = False
     state_verified: bool = True
     running: bool = False
+    process_started: float = 0
     model: str = ""
     branch: str = ""
     last_activity: float = 0
+    last_edit: float = 0
     context_tokens: int = 0
     compactions: int = 0
     plan: list[PlanStep] = field(default_factory=list)
     plan_done: int = 0
     current_step: str = ""
+    current_action: str = ""
     summary: str = ""
     needs_action: str = ""
     subagents: list[Subagent] = field(default_factory=list)
@@ -80,10 +88,16 @@ class Session:
 
     @property
     def active_subagents(self) -> int:
-        # 親が動いていなければ、未完了の記録は中断された残りとみなす。
-        if self.state != WORKING:
-            return 0
-        return sum(not agent.finished for agent in self.subagents)
+        return sum(map(self.is_subagent_active, self.subagents))
+
+    def is_subagent_active(self, agent: Subagent) -> bool:
+        # 子はバックグラウンドで動くため、親が待機中でも作業していることがある。
+        # 今のプロセスの起動前で止まった未完了の記録は、中断された残りとみなす。
+        return (
+            self.running
+            and not agent.finished
+            and agent.last_activity >= self.process_started
+        )
 
 
 @dataclass
@@ -92,6 +106,7 @@ class Project:
     name: str
     status: str
     sessions: list[Session]
+    automatic: bool = True
 
     @property
     def last_activity(self) -> float:
@@ -105,6 +120,31 @@ class Project:
 def project_root(cwd: str) -> str:
     """Claude Code が作る worktree は元のプロジェクトに含める。"""
     return cwd.partition("/.claude/worktrees/")[0].rstrip("/") or cwd
+
+
+def decide_status(
+    manual: ManualStatus | None, sessions: list[Session], now: float
+) -> tuple[str, bool]:
+    """(ステータス, 自動で決めたか)。
+
+    保守中と完了済みは記録から分からないため、自動では付けない。
+    """
+    last_activity = max((s.last_activity for s in sessions), default=0)
+    last_edit = max((s.last_edit for s in sessions), default=0)
+    is_reopened = (
+        manual is not None
+        and manual.status == "completed"
+        and 0 < manual.since < last_edit
+    )
+    if manual and not is_reopened:
+        return manual.status, False
+    if not last_activity:
+        return UNSET, True
+    if now - last_activity >= ON_HOLD_AFTER_DAYS * 24 * 60 * 60:
+        return "on-hold", True
+    if is_reopened:
+        return "modification", True
+    return "development" if last_edit else "consulting", True
 
 
 def decide_state(live: LiveProcess | None, desktop: DesktopSession | None) -> str:
@@ -125,6 +165,7 @@ def build_session(
     live: LiveProcess | None,
     desktop: DesktopSession | None,
     subagents: list[Subagent],
+    last_edit: float = 0,
 ) -> Session:
     cwd = (
         (desktop.cwd if desktop else "")
@@ -136,7 +177,7 @@ def build_session(
         (desktop.title if desktop else "")
         or (transcript.title if transcript else "")
         or (live.name if live else "")
-        or f"(無題 {session_id[:8]})"
+        or f"{UNTITLED_PREFIX}{session_id[:8]})"
     )
     entrypoint = (transcript.entrypoint if transcript else "") or (
         live.entrypoint if live else ""
@@ -146,11 +187,14 @@ def build_session(
         id=session_id,
         project_path=project_root(cwd),
         title=title,
+        untitled=title.startswith(UNTITLED_PREFIX),
         source="desktop" if is_desktop else "cli",
         state=decide_state(live, desktop),
         state_verified=live is None or live.verified,
         running=live is not None,
+        process_started=live.started_at if live else 0,
         subagents=subagents,
+        last_edit=last_edit,
     )
     if desktop:
         session.model = desktop.model
@@ -167,6 +211,8 @@ def build_session(
         session.plan = transcript.plan.steps
         session.plan_done = transcript.plan.done
         session.current_step = transcript.plan.current
+        if session.state == WORKING:
+            session.current_action = transcript.last_action
     if live:
         session.last_activity = max(session.last_activity, live.updated_at)
         if live.status == "waiting":
@@ -189,31 +235,24 @@ class Dashboard:
     def __init__(self, claude_home: Path, desktop_home: Path) -> None:
         self.claude_home = claude_home
         self.desktop_home = desktop_home
-        self.warnings: list[str] = []
+        self.warnings: list[Notice] = []
         self._transcripts: dict[Path, Transcript] = {}
 
-    def projects(self, statuses: dict[str, str]) -> list[Project]:
+    def projects(self, manual: dict[str, ManualStatus]) -> list[Project]:
         self.warnings = []
         if not self.claude_home.is_dir():
-            self.warnings.append(
-                f"{self.claude_home} がありません。CLAUDE_CONFIG_DIR で場所を指定できます"
-            )
-        grouped: dict[str, list[Session]] = {path: [] for path in statuses}
+            self.warnings.append(Notice("missing_home", str(self.claude_home)))
+        grouped: dict[str, list[Session]] = {path: [] for path in manual}
         for session in self._sessions():
             grouped.setdefault(session.project_path, []).append(session)
         names = display_names(list(grouped))
         order = list(STATE_LABELS)
-        projects = [
-            Project(
-                path=path,
-                name=names[path],
-                status=statuses.get(path, UNSET),
-                sessions=sorted(
-                    sessions, key=lambda s: (order.index(s.state), -s.last_activity)
-                ),
-            )
-            for path, sessions in grouped.items()
-        ]
+        now = time.time()
+        projects = []
+        for path, sessions in grouped.items():
+            status, automatic = decide_status(manual.get(path), sessions, now)
+            sessions.sort(key=lambda s: (order.index(s.state), -s.last_activity))
+            projects.append(Project(path, names[path], status, sessions, automatic))
         return sorted(projects, key=lambda p: p.last_activity, reverse=True)
 
     def _sessions(self) -> list[Session]:
@@ -223,6 +262,12 @@ class Dashboard:
         transcripts = self._refresh_transcripts()
         # アプリの 1 セッションが会話 ID を切り替えた場合、古い ID は同じ作業の過去分。
         superseded = {i for row in desktop_rows for i in row.prior_ids} - set(desktop)
+        # ステータスの判定には、切り替える前の会話での編集も含める。
+        edits = {i: transcript.last_edit for i, transcript in transcripts.items()}
+        for row in desktop_rows:
+            edits[row.session_id] = max(
+                edits.get(i, 0) for i in (row.session_id, *row.prior_ids)
+            )
         ids = (set(transcripts) | set(live) | set(desktop)) - superseded
         return [
             build_session(
@@ -233,6 +278,7 @@ class Dashboard:
                 sources.read_subagents(transcripts[session_id].path, self.warnings)
                 if session_id in transcripts
                 else [],
+                edits.get(session_id, 0),
             )
             for session_id in sorted(ids)
         ]
@@ -244,13 +290,11 @@ class Dashboard:
             try:
                 transcript.refresh()
             except OSError as error:
-                self.warnings.append(
-                    f"{path} を読めないため無視しました ({type(error).__name__})"
-                )
+                self.warnings.append(sources.unreadable(path, error))
                 continue
             if transcript.bad_lines:
                 self.warnings.append(
-                    f"{path} の {transcript.bad_lines} 行は JSON として読めず、除外しました"
+                    Notice("bad_lines", str(path), str(transcript.bad_lines))
                 )
             known = latest.get(transcript.session_id)
             if known is None or transcript.last_activity > known.last_activity:

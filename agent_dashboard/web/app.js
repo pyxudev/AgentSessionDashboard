@@ -1,0 +1,440 @@
+"use strict";
+
+const REFRESH_MS = 3000;
+const REFRESH_FEEDBACK_MS = 500;
+const AGENTS_SHOWN = 3;
+const SESSIONS_SHOWN = 3;
+const HIGH_CONTEXT = 0.8;
+const ICONS = {
+  needs_input: "!", working: "▶", review: "◆", idle: "○",
+  done: "✓", stopped: "■", archived: "▣", interrupted: "■",
+};
+const ACTIVE = ["needs_input", "working"];
+
+const byId = (id) => document.getElementById(id);
+const view = {
+  data: null,
+  cards: new Map(), // プロジェクトのパス → カードの部品
+  pending: new Map(), // 保存中のステータス
+  saves: Promise.resolve(),
+  saveError: null, // 次に変更するまで表示し続ける
+  loadError: null,
+  opened: new Map(), // 利用者が開閉したものだけを覚え、ほかは状態に合わせる
+  expanded: new Set(), // 「ほか n 件」を開いた一覧
+  pressing: false,
+  request: 0,
+  drawn: "",
+};
+
+// 題名などは外部由来の文字列なので、HTML としては解釈させない。
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else node.setAttribute(name, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+
+function relative(iso) {
+  if (!iso) return t("time.unknown");
+  const minutes = Math.floor(Math.max(0, Date.now() - Date.parse(iso)) / 60000);
+  if (minutes < 1) return t("time.now");
+  if (minutes < 60) return t("time.minutes", { n: minutes });
+  if (minutes < 1440) return t("time.hours", { n: Math.floor(minutes / 60) });
+  return t("time.days", { n: Math.floor(minutes / 1440) });
+}
+
+const titleOf = (session) => (session.untitled ? t("untitled", { id: session.id.slice(0, 8) }) : session.title);
+const time = (iso) => h("time", { class: "muted", datetime: iso || "" }, relative(iso));
+
+function stateLabel(state, verified = true, suffix = "") {
+  const title = verified ? null : t("state.unverified");
+  return h("span", { class: "state", "data-state": state, "data-icon": ICONS[state], title },
+    `${t(`state.${state}`)}${verified ? "" : "?"}${suffix}`);
+}
+
+function meter(label, value, high = false) {
+  const percent = Math.min(100, Math.round(value * 100));
+  const bar = h("div");
+  bar.style.width = `${percent}%`;
+  return h("div", {
+    class: high ? "meter high" : "meter", role: "progressbar", "aria-label": label,
+    "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": percent,
+  }, bar);
+}
+
+const shownSessions = (project) => project.sessions.filter(
+  (s) => s.state !== "archived" || byId("show-archived").checked,
+);
+
+function shownProjects() {
+  const query = byId("search").value.trim().toLowerCase();
+  const status = byId("status-filter").value;
+  return view.data.projects.filter((p) =>
+    (shownSessions(p).length || !p.status_automatic)
+    && [p.name, ...shownSessions(p).map(titleOf)].some((text) => text.toLowerCase().includes(query))
+    && (!status || p.status === status));
+}
+
+function reveal(project, session) {
+  view.opened.set(session.id, true);
+  view.expanded.add(`sessions:${project.path}`);
+  if (!shownProjects().includes(project)) {
+    byId("search").value = "";
+    byId("status-filter").value = "";
+  }
+  draw();
+  view.cards.get(project.path)?.root.scrollIntoView({ block: "start" });
+}
+
+function moreButton(key, hidden) {
+  const all = view.expanded.has(key);
+  return hidden > 0 && h("button", {
+    type: "button", class: "link", "data-key": key,
+    onclick: () => {
+      if (all) view.expanded.delete(key); else view.expanded.add(key);
+      draw();
+    },
+  }, all ? t("less") : t("more", { n: hidden }));
+}
+
+function drawCounts() {
+  const sessions = view.data.projects.flatMap(shownSessions);
+  byId("counts").replaceChildren(...view.data.states.flatMap((state) => {
+    const count = sessions.filter((s) => s.state === state).length;
+    return count ? [h("li", {}, stateLabel(state, true, ` ${count}`))] : [];
+  }));
+}
+
+function drawRunning() {
+  const cards = view.data.projects.flatMap((project) => project.sessions
+    .filter((s) => ACTIVE.includes(s.state) || s.subagents.active)
+    .map((s) => h("button", {
+      type: "button", "data-key": `run:${s.id}`,
+      onclick: () => reveal(project, s),
+    },
+    h("div", { class: "row" }, stateLabel(s.state, s.state_verified),
+      h("span", { class: "muted", title: project.path }, project.title)),
+    h("strong", {}, titleOf(s)),
+    // 行数を固定し、更新のたびに下のボタンの位置がずれるのを防ぐ。
+    h("div", { class: "line" }, s.needs_action ? t("needs", { text: s.needs_action })
+      : s.progress.current ? `${s.progress.done}/${s.progress.total} ${s.progress.current}` : t("plan.none")),
+    h("div", { class: "line code" }, s.progress.action || t("action.none")),
+    h("div", { class: "line muted" }, t("agents.active", { n: s.subagents.active })))));
+  byId("running").replaceChildren(...(cards.length ? cards
+    : [h("p", { class: "empty" }, t("running.empty"))]));
+}
+
+function block(name, title, value, ...children) {
+  return h("section", { class: `block ${name}` },
+    h("h5", {}, h("span", {}, title), value && h("span", { class: "value" }, value)), ...children);
+}
+
+function planBlock(session) {
+  const { steps, done, total } = session.progress;
+  return block("plan", t("plan"), total ? `${done} / ${total}` : null,
+    total ? meter(t("plan.meter"), done / total) : h("p", { class: "muted" }, t("plan.none")),
+    h("ol", { class: "steps" }, steps.map((step) => h("li", { "data-status": step.status },
+      h("span", {}, step.text,
+        h("span", { class: "visually-hidden" }, ` (${t(`step.${step.status}`)})`))))));
+}
+
+function agentsBlock(session) {
+  const order = ["working", "interrupted", "done"];
+  const agents = [...session.subagents.items].sort((a, b) =>
+    order.indexOf(a.state) - order.indexOf(b.state)
+    || Date.parse(b.last_activity) - Date.parse(a.last_activity));
+  const key = `agents:${session.id}`;
+  const limit = Math.max(AGENTS_SHOWN, session.subagents.active);
+  const count = t("agents.count", { active: session.subagents.active, total: agents.length });
+  return block("agents-block", t("agents"), agents.length ? count : null,
+    agents.length ? null : h("p", { class: "muted" }, t("agents.none")),
+    h("ul", { class: "agents" }, (view.expanded.has(key) ? agents : agents.slice(0, limit)).map((a) => h("li", {},
+      h("div", { class: "row" }, stateLabel(a.state), h("span", { class: "muted" }, a.kind || t("agents.unknown")),
+        time(a.last_activity)),
+      a.description && h("div", {}, a.description),
+      a.state === "working" && a.action && h("div", { class: "code" }, a.action)))),
+    moreButton(key, agents.length - limit));
+}
+
+function contextBlock(session) {
+  const { tokens, window: limit, compactions } = session.context;
+  const ratio = tokens ? tokens / limit : 0;
+  const k = (n) => `${Math.round(n / 1000).toLocaleString(document.documentElement.lang)}k`;
+  return block("context", t("context"), tokens ? `${Math.round(ratio * 100)}%` : null,
+    tokens ? meter(t("context.meter"), ratio, ratio >= HIGH_CONTEXT) : null,
+    h("p", {}, tokens ? `${k(tokens)} / ${k(limit)}` : t("context.none")),
+    h("p", { class: "muted" }, t("context.compactions", { n: compactions })));
+}
+
+function sessionBlock(session, index) {
+  const isActive = ACTIVE.includes(session.state) || session.subagents.active > 0;
+  const open = view.opened.get(session.id) ?? isActive;
+  const { done, total } = session.progress;
+  const facts = [t(`source.${session.source}`), session.model, session.branch];
+  return h("details", { class: "session", open },
+    h("summary", {
+      "data-key": `session:${session.id}`,
+      onclick: (event) => {
+        event.preventDefault();
+        view.opened.set(session.id, !open);
+        draw();
+      },
+    },
+    // 先頭のセッションの題名はカードのタイトルに出ている。2 件目以降は題名で区別する。
+    h("h4", {}, index === 0 ? t("details") : titleOf(session)),
+    h("div", { class: "row" }, stateLabel(session.state, session.state_verified),
+      total ? h("span", { class: "plan-count" }, t("plan.short", { done, total })) : null,
+      time(session.last_activity)),
+    h("div", { class: "muted facts" }, facts.filter(Boolean).map((fact) => h("span", {}, fact)))),
+    open && h("div", { class: "body" },
+      session.needs_action && h("p", { class: "callout" }, t("needs", { text: session.needs_action })),
+      session.progress.action && h("p", { class: "action" },
+        h("span", { class: "muted" }, t("action")), h("span", { class: "code" }, session.progress.action)),
+      h("div", { class: "columns" }, planBlock(session), agentsBlock(session), contextBlock(session)),
+      session.summary && block("summary", t("summary"), null, h("p", {}, session.summary))));
+}
+
+const statusOption = (key, text) => h("option", { value: key },
+  h("span", { class: "dot", "data-status": key || "all" }), text);
+const statusOptions = () => view.data.statuses.map((key) => statusOption(key, t(`status.${key}`)));
+// 閉じた状態にも選択肢と同じ色の印を出す。未対応のブラウザーでは標準の表示になる。
+const selectedButton = () => h("button", { type: "button" }, h("selectedcontent"));
+
+// 長いパスは途中を省き、末尾のフォルダー名は必ず見せる。
+function pathLine(path) {
+  const end = path.lastIndexOf("/") + 1;
+  return h("p", { class: "path muted", title: path },
+    h("span", { class: "line" }, path.slice(0, end)), h("span", { class: "folder" }, path.slice(end)));
+}
+
+function createCard(path) {
+  const card = {
+    name: h("h3"),
+    activity: h("div"),
+    status: h("select", {
+      "data-key": `status:${path}`, onchange: () => changeStatus(path, card.status.value),
+    }, selectedButton(), statusOption("unset", ""), statusOptions()),
+    sessions: h("div"),
+  };
+  card.root = h("article", { class: "project" },
+    h("header", {}, h("div", {}, card.name, pathLine(path), card.activity), card.status),
+    card.sessions);
+  return card;
+}
+
+// 先頭の選択肢は「自動」。自動判定中はその結果を示し、手動のときは自動へ戻す操作になる。
+function showStatus(select, status, automatic) {
+  const isJudged = automatic && status !== "unset";
+  const text = isJudged ? t(`status.${status}`) : t(automatic ? "status.change" : "status.clear");
+  const value = automatic ? "unset" : status;
+  const option = [...select.options].find((o) => o.value === "unset");
+  const drawn = `${automatic} ${status} ${text}`;
+  if (select.value === value && select.dataset.drawn === drawn) return;
+  select.dataset.drawn = drawn;
+  option.replaceChildren(
+    h("span", { class: "dot", "data-status": automatic ? status : "unset" }), text,
+    ...(isJudged ? [h("span", { class: "muted" }, t("status.auto"))] : []));
+  select.value = value;
+  // 閉じた状態の表示は選択時の複製なので、文言の変更を反映させる。
+  const shown = select.querySelector("selectedcontent");
+  shown?.replaceChildren(...[...select.selectedOptions[0].childNodes].map((n) => n.cloneNode(true)));
+}
+
+function updateCard(card, project) {
+  const sessions = shownSessions(project);
+  const key = `sessions:${project.path}`;
+  const limit = Math.max(SESSIONS_SHOWN, sessions.filter((s) => ACTIVE.includes(s.state)).length);
+  const pending = view.pending.get(project.path);
+  card.name.textContent = sessions.length ? titleOf(sessions[0]) : project.title;
+  card.activity.replaceChildren(time(project.last_activity));
+  card.status.setAttribute("aria-label", t("status.label", { name: project.name }));
+  showStatus(card.status, pending ?? project.status, pending ? pending === "unset" : project.status_automatic);
+  card.sessions.replaceChildren(
+    ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit)).map(sessionBlock),
+    ...[moreButton(key, sessions.length - limit)].filter(Boolean),
+    ...(sessions.length ? [] : [h("p", { class: "empty" }, t("sessions.empty"))]),
+  );
+}
+
+function drawProjects() {
+  const grid = byId("projects");
+  const projects = shownProjects();
+  const roots = projects.map((project) => {
+    if (!view.cards.has(project.path)) view.cards.set(project.path, createCard(project.path));
+    const card = view.cards.get(project.path);
+    updateCard(card, project);
+    return card.root;
+  });
+  // カードを動かすと開いているドロップダウンが閉じるため、操作中は並べ替えない。
+  const isChoosing = document.activeElement?.closest("#projects select");
+  const sameCards = roots.length === grid.children.length && roots.every((r) => r.parentNode === grid);
+  const sameOrder = sameCards && roots.every((r, index) => r === grid.children[index]);
+  if (!sameOrder && !(isChoosing && sameCards)) grid.replaceChildren(...roots);
+  byId("no-projects").hidden = projects.length > 0;
+}
+
+function draw() {
+  // 押している途中で部品を作り直すと、クリックが成立しない。離した後に描き直す。
+  if (!view.data || view.pressing) return;
+  const focused = document.activeElement?.dataset?.key;
+  drawCounts();
+  drawRunning();
+  drawProjects();
+  // 自動更新で部品を作り直しても、キーボードの位置を失わせない。
+  if (focused && document.activeElement?.dataset?.key !== focused) {
+    document.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function drawStatusFilter() {
+  const filter = byId("status-filter");
+  if (filter.options.length) return;
+  filter.append(selectedButton(), statusOption("", t("filter.all")), ...statusOptions());
+}
+
+function describeError(error) {
+  if (!error) return "";
+  // 応答の code は i18n.js の error.* と対応する。
+  return MESSAGES.ja[`error.${error.code}`] ? t(`error.${error.code}`, error) : t("error.unknown");
+}
+
+function drawMessages() {
+  const saveError = describeError(view.saveError);
+  const warnings = view.data?.warnings.map((w) => t(`notice.${w.code}`, w)) ?? [];
+  const text = [saveError && t("error.save", { text: saveError }), describeError(view.loadError), ...warnings]
+    .filter(Boolean).join(" / ");
+  const box = byId("message");
+  if (box.textContent !== text) box.textContent = text;
+  box.hidden = !text;
+}
+
+async function call(url, options) {
+  let response;
+  try {
+    response = await fetch(url, options);
+  } catch {
+    throw { code: "connection" };
+  }
+  const body = await response.json();
+  if (!response.ok) throw body;
+  return body;
+}
+
+function drawUpdated() {
+  if (!view.data) return;
+  const clock = new Date(view.data.generated_at).toLocaleTimeString(document.documentElement.lang);
+  byId("updated").textContent = t("updated", { time: clock });
+}
+
+async function refresh() {
+  const request = ++view.request;
+  try {
+    const data = await call("/api/dashboard");
+    if (request !== view.request) return; // ステータス変更より前の古い結果
+    view.data = data;
+    view.loadError = null;
+    const { generated_at: _, ...content } = data;
+    const drawn = JSON.stringify(content);
+    drawStatusFilter();
+    if (drawn !== view.drawn) draw();
+    view.drawn = drawn;
+    document.querySelectorAll("time").forEach((t) => { t.textContent = relative(t.dateTime); });
+    drawUpdated();
+  } catch (error) {
+    if (request !== view.request) return;
+    view.loadError = error;
+  }
+  drawMessages();
+}
+
+async function refreshNow() {
+  const button = byId("refresh");
+  if (button.getAttribute("aria-busy") === "true") return;
+  button.setAttribute("aria-busy", "true");
+  try {
+    await view.saves; // 保存中のステータスを古い値で上書きしない
+    // 読み込みは一瞬で終わるので、押したことが分かる長さだけ表示を続ける。
+    await Promise.all([refresh(), new Promise((done) => setTimeout(done, REFRESH_FEEDBACK_MS))]);
+  } finally {
+    button.setAttribute("aria-busy", "false");
+  }
+}
+
+async function saveStatus(path, status) {
+  view.saveError = null;
+  try {
+    await call("/api/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, status }),
+    });
+  } catch (error) {
+    view.saveError = error;
+  }
+  if (view.pending.get(path) === status) view.pending.delete(path);
+  await refresh();
+  draw(); // 保存に失敗したときは、選択を元の値に戻す
+}
+
+function changeStatus(path, status) {
+  // 矢印キーでは続けて変わるため、選んだ順に 1 件ずつ保存する。
+  view.pending.set(path, status);
+  view.saves = view.saves.then(() => saveStatus(path, status));
+}
+
+async function poll() {
+  if (!document.hidden && !view.pending.size) await refresh();
+  setTimeout(poll, REFRESH_MS);
+}
+
+function changeLanguage(value) {
+  setPreference("language", value);
+  translatePage();
+  view.cards.clear(); // 選択肢の文字も作り直す
+  const filter = byId("status-filter");
+  const selected = filter.value;
+  filter.replaceChildren();
+  if (view.data) drawStatusFilter();
+  filter.value = selected;
+  view.pressing = false; // クリックの処理中なので、待たずに描き直せる
+  draw();
+  drawUpdated();
+  drawMessages();
+}
+
+function drawPreferences() {
+  byId("theme").setAttribute("aria-checked", String(getPreference("theme") === "dark"));
+  for (const button of document.querySelectorAll("[data-language]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.language === getPreference("language")));
+  }
+}
+
+byId("refresh").addEventListener("click", refreshNow);
+byId("theme").addEventListener("click", () => {
+  setPreference("theme", getPreference("theme") === "dark" ? "light" : "dark");
+  drawPreferences();
+});
+for (const button of document.querySelectorAll("[data-language]")) {
+  button.addEventListener("click", () => {
+    changeLanguage(button.dataset.language);
+    drawPreferences();
+  });
+}
+systemDark.addEventListener("change", () => {
+  applyPreferences();
+  drawPreferences();
+});
+drawPreferences();
+translatePage();
+for (const id of ["search", "status-filter", "show-archived"]) byId(id).addEventListener("input", draw);
+document.addEventListener("pointerdown", () => { view.pressing = true; });
+for (const name of ["pointerup", "pointercancel"]) {
+  // click は pointerup の後に届くため、その処理が済んでから描き直す。
+  document.addEventListener(name, () => setTimeout(() => { view.pressing = false; draw(); }, 0));
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !view.pending.size) refresh(); });
+poll();
