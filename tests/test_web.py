@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import socket
 import threading
 import time
@@ -58,6 +59,17 @@ class ServerTest(FakeHomeTest):
                 self.assertEqual(response.status, 200)
                 self.assertTrue(body)
                 self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+
+    def test_page_version_changes_with_page_files(self):
+        folder = self.root / "web"
+        shutil.copytree(web.WEB_ROOT, folder)
+        with mock.patch.object(web, "WEB_ROOT", folder):
+            version = lambda: json.loads(self.request("GET", "/api/dashboard")[1])["page_version"]
+            before = version()
+            self.assertEqual(version(), before)
+            later = time.time() + 60
+            os.utime(folder / "app.js", (later, later))
+            self.assertNotEqual(version(), before)
 
     def test_other_files_are_not_served(self):
         for path in ("/../web.py", "/web.py", "/%2e%2e/web.py", "/api/x"):
