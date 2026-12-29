@@ -249,16 +249,19 @@ function updateCard(card, project) {
   const key = `sessions:${project.path}`;
   const limit = Math.max(SESSIONS_SHOWN, sessions.filter((s) => ACTIVE.includes(s.state)).length);
   const pending = view.pending.get(project.path);
-  card.name.textContent = sessions.length ? titleOf(sessions[0]) : project.title;
+  const [titled] = sessions.length ? sessions : project.sessions;
+  card.name.textContent = titled ? titleOf(titled) : project.title;
   card.activity.replaceChildren(time(project.last_activity));
   card.status.setAttribute("aria-label", t("status.label", { name: project.name }));
   showStatus(card.status, pending ?? project.status, pending ? pending === "unset" : project.status_automatic);
   card.sessions.replaceChildren(
     ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit)).map(sessionBlock),
     ...[moreButton(key, sessions.length - limit)].filter(Boolean),
-    ...(sessions.length ? [] : [h("p", { class: "empty" }, t("sessions.empty"))]),
+    ...(sessions.length ? [] : [h("p", { class: "empty" }, project.sessions.length ? t("sessions.archived") : t("sessions.empty"))]),
   );
 }
+
+const isChoosing = () => document.activeElement?.closest("#projects select");
 
 function drawProjects() {
   const grid = byId("projects");
@@ -270,10 +273,9 @@ function drawProjects() {
     return card.root;
   });
   // カードを動かすと開いているドロップダウンが閉じるため、操作中は並べ替えない。
-  const isChoosing = document.activeElement?.closest("#projects select");
   const sameCards = roots.length === grid.children.length && roots.every((r) => r.parentNode === grid);
   const sameOrder = sameCards && roots.every((r, index) => r === grid.children[index]);
-  if (!sameOrder && !(isChoosing && sameCards)) grid.replaceChildren(...roots);
+  if (!sameOrder && !(isChoosing() && sameCards)) grid.replaceChildren(...roots);
   byId("no-projects").hidden = projects.length > 0;
 }
 
@@ -335,6 +337,12 @@ async function refresh() {
   try {
     const data = await call("/api/dashboard");
     if (request !== view.request) return; // ステータス変更より前の古い結果
+    const isOutdated = view.data && view.data.page_version !== data.page_version;
+    if (isOutdated && !view.pending.size && !isChoosing()) {
+      location.reload();
+      return;
+    }
+    if (isOutdated) data.page_version = view.data.page_version; // 操作が終わった次の更新で読み込み直す
     view.data = data;
     view.loadError = null;
     const { generated_at: _, ...content } = data;

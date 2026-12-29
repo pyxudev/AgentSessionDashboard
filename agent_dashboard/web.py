@@ -37,6 +37,11 @@ SECURITY_HEADERS = {
 }
 
 
+def page_version() -> str:
+    """画面のファイルを変えると変わる値。開いたままの古い画面に読み込み直させる。"""
+    return str(max((WEB_ROOT / name).stat().st_mtime_ns for name, _ in STATIC_FILES.values()))
+
+
 class PortError(Exception):
     """待ち受けに使えるポートがない。"""
 
@@ -90,6 +95,7 @@ class DashboardServer(ThreadingHTTPServer):
             projects = self.dashboard.projects(self.store.load())
             return {
                 "generated_at": iso_time(time.time()),
+                "page_version": page_version(),
                 "projects": [project_json(project) for project in projects],
                 "warnings": [asdict(notice) for notice in self.dashboard.warnings],
                 "statuses": list(STATUSES),
