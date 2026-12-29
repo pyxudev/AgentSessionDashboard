@@ -1,0 +1,384 @@
+"""Claude Code CLI とデスクトップアプリが残すファイルの読み取り(読み取り専用)。
+
+どちらの形式も非公開で、バージョン更新で変わり得る。そのため欠けた項目や
+未知の値はエラーにせず「不明」として扱い、読めなかった事実だけを警告に残す。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+CONTEXT_USAGE_KEYS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+# 件数・容量の大半を占め、集計に使わない行。JSON を解析せずに読み飛ばす。
+SKIPPED_LINE_PREFIXES = (
+    b'{"type":"api-request',
+    b'{"type":"call-started"',
+    b'{"type":"file-history',
+)
+
+
+def claude_home() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def desktop_home() -> Path:
+    override = os.environ.get("ASD_DESKTOP_DIR")
+    if override:
+        return Path(override)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Claude"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "Claude"
+
+
+def as_dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def as_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def as_number(value: Any) -> float:
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return value if is_number else 0
+
+
+def read_json(path: Path, warnings: list[str]) -> dict:
+    try:
+        return as_dict(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}  # 一覧取得から読み取りまでの間にセッションが終了した
+    except (OSError, ValueError) as error:
+        warnings.append(f"{path} を読めないため無視しました ({type(error).__name__})")
+        return {}
+
+
+def parse_timestamp(value: Any) -> float:
+    try:
+        return datetime.fromisoformat(as_text(value)).timestamp()
+    except ValueError:
+        return 0
+
+
+@dataclass
+class PlanStep:
+    text: str
+    status: str = "pending"
+
+
+class Plan:
+    """作業計画ツールの呼び出しを順に適用し、最新の計画を復元する。"""
+
+    def __init__(self) -> None:
+        self.steps: list[PlanStep] = []
+        self._built_from_tasks = False
+
+    def apply(self, tool: str, args: dict) -> None:
+        if tool.endswith("ccd_turn__update_plan"):
+            self._update_plan(args)
+        elif tool.endswith("ccd_turn__wrap_up"):
+            self._mark_all_completed()
+        elif tool == "TodoWrite":
+            self._replace(as_list(args.get("todos")))
+        elif tool == "TaskCreate":
+            self._create_task(args)
+        elif tool == "TaskUpdate":
+            self._update_task(args)
+
+    @property
+    def done(self) -> int:
+        return sum(step.status == "completed" for step in self.steps)
+
+    @property
+    def current(self) -> str:
+        for wanted in ("in_progress", "pending"):
+            for step in self.steps:
+                if step.status == wanted:
+                    return step.text
+        return ""
+
+    def _replace(self, items: list) -> None:
+        self._built_from_tasks = False
+        self.steps = [
+            PlanStep(as_text(i.get("content")), as_text(i.get("status")) or "pending")
+            for i in map(as_dict, items)
+        ]
+
+    def _mark_all_completed(self) -> None:
+        for step in self.steps:
+            step.status = "completed"
+
+    def _step(self, number: Any) -> PlanStep | None:
+        try:
+            index = int(number) - 1
+        except (TypeError, ValueError):
+            return None
+        return self.steps[index] if 0 <= index < len(self.steps) else None
+
+    def _update_plan(self, args: dict) -> None:
+        if as_list(args.get("items")):
+            self._replace(args["items"])
+        for number in as_list(args.get("done")):
+            if step := self._step(number):
+                step.status = "completed"
+        if args.get("advance") is True:
+            self._advance()
+        if step := self._step(args.get("start")):
+            step.status = "in_progress"
+
+    def _advance(self) -> None:
+        for step in self.steps:
+            if step.status == "in_progress":
+                step.status = "completed"
+                break
+        for step in self.steps:
+            if step.status == "pending":
+                step.status = "in_progress"
+                break
+
+    def _create_task(self, args: dict) -> None:
+        # Task 系は一括の置き換えがないため、全件完了後の作成を新しい計画とみなすと
+        # taskId の連番がずれる。番号を保つために常に末尾へ追加する。
+        if not self._built_from_tasks:
+            self.steps = []
+            self._built_from_tasks = True
+        self.steps.append(PlanStep(as_text(args.get("subject"))))
+
+    def _update_task(self, args: dict) -> None:
+        step = self._step(args.get("taskId")) if self._built_from_tasks else None
+        if step and as_text(args.get("status")):
+            step.status = args["status"]
+
+
+class Transcript:
+    """1 セッション分の JSONL。追記分だけを読むので、繰り返し更新しても軽い。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.session_id = path.stem
+        self._reset()
+
+    def _reset(self) -> None:
+        self._offset = 0
+        self.plan = Plan()
+        self.title = ""
+        self.model = ""
+        self.branch = ""
+        self.entrypoint = ""
+        self.context_tokens = 0
+        self.compactions = 0
+        self.last_activity = 0.0
+        self.last_cwd = ""
+        self._launch_cwd = ""
+        self.bad_lines = 0
+
+    @property
+    def cwd(self) -> str:
+        return self._launch_cwd or self.last_cwd
+
+    def refresh(self) -> None:
+        if self.path.stat().st_size < self._offset:
+            self._reset()
+        with self.path.open("rb") as stream:
+            stream.seek(self._offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break  # 書き込み途中の行は次回に読む
+                self._offset += len(line)
+                self._feed(line)
+
+    def _feed(self, line: bytes) -> None:
+        if line.startswith(SKIPPED_LINE_PREFIXES) or not line.strip():
+            return
+        try:
+            row = as_dict(json.loads(line))
+        except ValueError:
+            self.bad_lines += 1
+            return
+        if row.get("isSidechain") is True:
+            return
+        self._note_common(row)
+        kind = row.get("type")
+        if kind == "assistant":
+            self._note_assistant(as_dict(row.get("message")))
+        elif kind == "custom-title":
+            self.title = as_text(row.get("customTitle")) or self.title
+        elif kind == "relocated":
+            self._note_cwd(as_text(row.get("relocatedCwd")))
+        elif kind == "system" and row.get("subtype") == "compact_boundary":
+            meta = as_dict(row.get("compactMetadata"))
+            self.compactions += 1
+            self.context_tokens = int(as_number(meta.get("postTokens")))
+
+    def _note_common(self, row: dict) -> None:
+        self._note_cwd(as_text(row.get("cwd")))
+        self.branch = as_text(row.get("gitBranch")) or self.branch
+        self.entrypoint = as_text(row.get("entrypoint")) or self.entrypoint
+        if row.get("type") in ("user", "assistant"):
+            timestamp = parse_timestamp(row.get("timestamp"))
+            self.last_activity = max(self.last_activity, timestamp)
+
+    def _note_cwd(self, cwd: str) -> None:
+        if not cwd:
+            return
+        self.last_cwd = cwd
+        # 記録上の cwd は会話中の cd で変わる。保存先フォルダー名は起動フォルダーの
+        # パスから作られるので、それと一致する cwd をプロジェクトの場所とみなす。
+        if re.sub(r"[^A-Za-z0-9]", "-", cwd) == self.path.parent.name:
+            self._launch_cwd = cwd
+
+    def _note_assistant(self, message: dict) -> None:
+        usage = as_dict(message.get("usage"))
+        tokens = int(sum(as_number(usage.get(key)) for key in CONTEXT_USAGE_KEYS))
+        if tokens:  # API エラー時の合成メッセージは 0 なので採用しない
+            self.context_tokens = tokens
+            self.model = as_text(message.get("model")) or self.model
+        for block in map(as_dict, as_list(message.get("content"))):
+            if block.get("type") == "tool_use":
+                self.plan.apply(as_text(block.get("name")), as_dict(block.get("input")))
+
+
+@dataclass
+class Subagent:
+    kind: str
+    description: str
+    finished: bool
+
+
+def read_subagents(transcript: Path, warnings: list[str]) -> list[Subagent]:
+    folder = transcript.with_suffix("") / "subagents"
+    agents = []
+    for path in sorted(folder.rglob("agent-*.meta.json")):
+        meta = read_json(path, warnings)
+        agents.append(
+            Subagent(
+                kind=as_text(meta.get("agentType")) or "不明",
+                description=as_text(meta.get("description")),
+                finished=meta.get("finished") is True,
+            )
+        )
+    return agents
+
+
+@dataclass
+class LiveProcess:
+    session_id: str
+    cwd: str
+    status: str
+    name: str
+    entrypoint: str
+    waiting_for: str
+    updated_at: float
+    verified: bool  # False: 別の PID 名前空間のため生存確認ができない
+
+
+def process_is_alive(pid: int, start_time: str, domain: str) -> bool | None:
+    """生存していれば True、終了済みなら False、確認できなければ None。"""
+    try:
+        own_namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        own_namespace = ""
+    if own_namespace and "pid:[" in domain and not domain.endswith(own_namespace):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True  # macOS など /proc がない環境
+    # PID の再利用を見分ける。プロセス名に空白や括弧が入り得るので最後の ")" で区切る。
+    actual_start = stat.rpartition(")")[2].split()[19]
+    return not start_time or actual_start == start_time
+
+
+def read_live_processes(home: Path, warnings: list[str]) -> dict[str, LiveProcess]:
+    live: dict[str, LiveProcess] = {}
+    # 同じフォルダーの *.key は接続用トークンなので、対象は *.json に限る。
+    for path in sorted((home / "sessions").glob("*.json")):
+        row = read_json(path, warnings)
+        pid = int(as_number(row.get("pid")))
+        session_id = as_text(row.get("sessionId"))
+        if pid <= 0 or not session_id:
+            continue
+        alive = process_is_alive(
+            pid, str(row.get("procStart") or ""), as_text(row.get("pidDomain"))
+        )
+        if alive is False:
+            continue
+        process = LiveProcess(
+            session_id=session_id,
+            cwd=as_text(row.get("cwd")),
+            status=as_text(row.get("status")),
+            name=as_text(row.get("name")),
+            entrypoint=as_text(row.get("entrypoint")),
+            waiting_for=as_text(row.get("waitingFor")),
+            updated_at=as_number(row.get("statusUpdatedAt")) / 1000,
+            verified=alive is True,
+        )
+        known = live.get(session_id)
+        if known is None or process.updated_at > known.updated_at:
+            live[session_id] = process
+    return live
+
+
+@dataclass
+class DesktopSession:
+    session_id: str
+    cwd: str
+    title: str
+    model: str
+    archived: bool
+    last_activity: float
+    category: str
+    summary: str
+    needs_action: str
+    prior_ids: list[str] = field(default_factory=list)
+
+
+def read_desktop_sessions(home: Path, warnings: list[str]) -> list[DesktopSession]:
+    sessions = []
+    for path in sorted((home / "claude-code-sessions").rglob("local_*.json")):
+        row = read_json(path, warnings)
+        session_id = as_text(row.get("cliSessionId"))
+        if not session_id:
+            continue
+        # 要約は返答ごとに作られる。最新の返答に対するものでなければ判定に使わない。
+        is_current = row.get("postTurnSummaryFor") == row.get("lastAssistantUuid")
+        summary = as_dict(row.get("postTurnSummary")) if is_current else {}
+        recap = as_text(as_dict(row.get("turnWrapUp")).get("description"))
+        sessions.append(
+            DesktopSession(
+                session_id=session_id,
+                cwd=as_text(row.get("originCwd")) or as_text(row.get("cwd")),
+                title=as_text(row.get("title")),
+                model=as_text(row.get("model")),
+                archived=row.get("isArchived") is True,
+                last_activity=as_number(row.get("lastActivityAt")) / 1000,
+                category=as_text(summary.get("status_category")),
+                summary=recap or as_text(summary.get("status_detail")),
+                needs_action=as_text(summary.get("needs_action")),
+                prior_ids=[
+                    i for i in as_list(row.get("priorCliSessionIds")) if as_text(i)
+                ],
+            )
+        )
+    return sessions
