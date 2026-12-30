@@ -136,6 +136,82 @@ class DashboardTest(FakeHomeTest):
         self.write_desktop("new", "/w/p", priorCliSessionIds=["old"])
         self.assertEqual(self.status(), ("development", True))
 
+    def plan_rows(self, call_id, recap="", at=TIME):
+        def call(name, args, suffix):
+            block = {"type": "tool_use", "id": call_id + suffix, "name": name, "input": args}
+            return {"type": "assistant", "timestamp": at, "message": {"content": [block]}}
+
+        rows = [call("mcp__ccd_turn__update_plan", {**ITEMS, "intro": call_id}, "")]
+        return rows + ([call("mcp__ccd_turn__wrap_up", {"recap": recap}, "w")] if recap else [])
+
+    def works(self):
+        return [(w.title, state) for w, state in self.projects()["/w/p"].works]
+
+    def test_works_cover_all_sessions_newest_first(self):
+        self.write_transcript("a", "/w/p", self.plan_rows("古い", "結果A", "2026-01-01T00:00:00Z"))
+        self.write_transcript("b", "/w/p", self.plan_rows("新しい"))
+        self.assertEqual(self.works(), [("新しい", "stopped"), ("古い", "done")])
+        self.write_live("b", os.getpid(), cwd="/w/p")
+        self.assertEqual(self.works(), [("新しい", "working"), ("古い", "done")])
+        self.assertEqual(self.projects()["/w/p"].summary[0], "結果A")
+
+    def test_forked_session_does_not_double_works(self):
+        for session in "ab":
+            self.write_transcript(session, "/w/p", self.plan_rows("同じ", "結果"))
+        self.assertEqual(self.works(), [("同じ", "done")])
+
+    def test_works_before_session_switch_are_kept(self):
+        self.write_transcript("old", "/w/p", self.plan_rows("前", "結果"))
+        self.write_transcript("new", "/w/p", [])
+        self.write_desktop("new", "/w/p", priorCliSessionIds=["old"])
+        self.assertEqual(self.works(), [("前", "done")])
+
+    def test_summary_falls_back_to_app_summary(self):
+        self.write_transcript("s", "/w/p", [{"type": "assistant", "uuid": "u", "timestamp": TIME}])
+        summary = self.summary("completed")
+        summary["postTurnSummary"]["status_detail"] = "済んだ"
+        self.write_desktop("s", "/w/p", **summary)
+        (session,) = self.projects()["/w/p"].sessions
+        self.assertEqual((self.projects()["/w/p"].summary[0], session.summary), ("済んだ", "済んだ"))
+
+    def test_finished_work_stays_done_during_next_request(self):
+        def tool(call_id, name, args, at):
+            block = {"type": "tool_use", "id": call_id, "name": name, "input": args}
+            return {"type": "assistant", "timestamp": at, "message": {"content": [block]}}
+
+        request = {"type": "user", "message": {"content": "次の依頼"}}
+        first = [
+            tool("1", "TaskCreate", {"subject": "a"}, "2026-01-01T00:00:00Z"),
+            tool("2", "TaskUpdate", {"taskId": "1", "status": "completed"}, "2026-01-01T00:01:00Z"),
+        ]
+        self.write_live("s", os.getpid(), cwd="/w/p")
+        self.write_transcript("s", "/w/p", first)
+        self.assertEqual([state for _, state in self.works()], ["working"])
+        self.write_transcript("s", "/w/p", [*first, request])
+        self.assertEqual([state for _, state in self.works()], ["done"])
+
+    def test_detailed_recap_is_used_until_next_request(self):
+        summary = self.summary("completed")
+        summary["postTurnSummary"]["status_detail"] = "短い要約"
+        self.write_desktop("s", "/w/p", **summary)
+        rows = self.plan_rows("題", "詳しい結果")
+        for extra, expected in (
+            ([], "詳しい結果"),
+            ([{"type": "user", "timestamp": TIME, "message": {"content": "次"}}], "短い要約"),
+        ):
+            self.write_transcript("s", "/w/p", rows + extra)
+            project = self.projects()["/w/p"]
+            self.assertEqual(project.summary[0], expected)
+            self.assertEqual(project.sessions[0].latest_summary[0], expected)
+
+    def test_newer_app_summary_wins_over_older_recap(self):
+        self.write_transcript("old", "/w/p", self.plan_rows("前", "古い", "2026-01-01T00:00:00Z"))
+        self.write_transcript("new", "/w/p", [{"type": "assistant", "timestamp": TIME}])
+        summary = self.summary("completed")
+        summary["postTurnSummary"]["status_detail"] = "新しい"
+        self.write_desktop("new", "/w/p", **summary)
+        self.assertEqual(self.projects()["/w/p"].summary[0], "新しい")
+
     def test_unknown_activity_is_not_judged(self):
         self.write_desktop("s", "/w/p")
         self.assertEqual(self.status(), ("unset", True))

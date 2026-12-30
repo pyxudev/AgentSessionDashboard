@@ -85,6 +85,14 @@ class ServerTest(FakeHomeTest):
         self.assertEqual(progress["action"], "Bash: テストを実行")
         self.assertNotIn("秘密の引数", body)
 
+    def test_project_overview(self):
+        project = json.loads(self.request("GET", "/api/dashboard")[1])["projects"][0]
+        self.assertIsNone(project["about"])
+        self.assertIsNone(project["summary"])
+        self.assertEqual(project["edited_files"], 0)
+        (work,) = project["works"]
+        self.assertEqual((work["title"], work["state"], len(work["steps"])), ("手順1", "stopped", 2))
+
     def test_title_is_folder_name_even_when_duplicated(self):
         self.write_transcript("t", "/x/alpha", [assistant(5)])
         projects = json.loads(self.request("GET", "/api/dashboard")[1])["projects"]
@@ -191,6 +199,7 @@ class TranslationTest(TestCase):
         used = set(re.findall(r'\bt\("([^"]+)"', script))
         used |= set(re.findall(r'data-i18n(?:-\w+)?="([^"]+)"', page))
         used |= {f"status.{key}" for key in [*STATUSES, "unset"]}
+        used |= {f"work.{key}" for key in ("done", "working", "stopped")}
         used |= {f"state.{key}" for key in [*STATE_LABELS, "interrupted"]}
         used |= {f"notice.{key}" for key in NOTICE_TEXTS}
         used |= {f"error.{key}" for key in re.findall(r'HTTPStatus\.\w+,\s*"(\w+)"', server)}

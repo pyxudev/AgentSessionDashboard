@@ -1,0 +1,18 @@
+{
+  "generated_at": "2026-12-30T03:40:13+00:00",
+  "kit_root": "/home/justin/.claude/plugins/cache/company-plugins/ai-code-review/0.1.0",
+  "repo": "/home/justin/AgentSessionDashboard",
+  "base": "origin/main",
+  "merge_base": "0a670f81de34cc457d6f22a531a178218ec013e7",
+  "mode": "worktree",
+  "diff_sha": "7090281e9165d5166866bdfc618aa1a90bf3a1b248b6306b622d4eacb2af82cb",
+  "changed_files": 42,
+  "diff_lines": 3480,
+  "diff_chars": 159741,
+  "spec_files": [],
+  "reviewers": [
+    "logic",
+    "security",
+    "architecture"
+  ]
+}
