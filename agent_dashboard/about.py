@@ -12,6 +12,7 @@ from .sources import Notice, as_dict, as_text, unreadable
 
 # 日本語版があれば優先する。
 README_NAMES = ("README.ja.md", "README.md", "README.txt", "README")
+DOCUMENT_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
 MAX_FILE_BYTES = 64 * 1024
 # 正規表現の処理時間は行の長さの 2 乗で増えるため、説明に足りる長さで切る。
 MAX_LINE_CHARS = 1000
@@ -106,13 +107,15 @@ def pyproject_description(text: str) -> str:
 
 
 def read_head(folder: Path, name: str) -> str:
-    """ファイルの先頭を読む。フォルダーの外を指すものと、通常のファイル以外は空とみなす。
+    """ファイルの先頭を読む。読むべきでないものは空とみなす。
 
-    取得したリポジトリの README が、利用者の別のファイルへのリンクになっていることがある。
+    取得したリポジトリの README が、利用者の別のファイルや .env へのリンクになっている
+    ことがある。フォルダーの外と、文書ではないファイルへのリンクはたどらない。
     パイプは開くと戻らないため、開く前に種類を確かめる。
     """
     path = (folder / name).resolve(strict=True)
-    if not path.is_relative_to(folder.resolve()) or not path.is_file():
+    is_document = path.name == name or path.suffix.lower() in DOCUMENT_SUFFIXES
+    if not is_document or not path.is_relative_to(folder.resolve()) or not path.is_file():
         return ""
     with path.open("rb") as stream:
         content = stream.read(MAX_FILE_BYTES + 1)
