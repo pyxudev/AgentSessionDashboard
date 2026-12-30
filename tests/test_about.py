@@ -110,6 +110,16 @@ class ReadAboutTest(FakeHomeTest):
         (folder / "README.ja.md").symlink_to("docs.md")
         self.assertEqual(read_about(folder, self.warnings).text, "中の文書")
 
+    def test_link_to_non_document_is_not_followed(self):
+        for target, link in ((".env", "README.md"), ("credentials.json", "package.json")):
+            with self.subTest(target):
+                self.read()
+                folder = self.root / "project"
+                (folder / target).write_text('{"description": "dummy"}')
+                (folder / link).symlink_to(target)
+                self.assertIsNone(read_about(folder, self.warnings))
+                self.assertEqual(self.warnings, [])
+
     def test_project_folder_itself_may_be_link(self):
         self.read(README__md="説明")
         (self.root / "alias").symlink_to(self.root / "project")
