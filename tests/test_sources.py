@@ -51,10 +51,98 @@ class PlanTest(TestCase):
         self.plan.apply("TaskUpdate", {"taskId": "2", "status": "completed"})
         self.assertEqual(self.statuses(), ["pending", "completed"])
 
+    def test_each_request_becomes_one_work(self):
+        self.plan.apply(UPDATE, {"items": [{"content": "a"}], "intro": "調べる"}, "1", 10)
+        self.plan.apply(UPDATE, {"items": [{"content": "b"}], "intro": "直す"}, "2", 20)
+        self.plan.apply(WRAP_UP, {"recap": "直した"}, "3", 30)
+        self.plan.apply(UPDATE, {"items": [{"content": "c"}], "intro": "次"}, "4", 40)
+        first, second = self.plan.works
+        self.assertEqual((first.id, first.title, first.recap), ("1", "直す", "直した"))
+        self.assertEqual((first.started, first.updated, first.is_done), (10, 30, True))
+        self.assertEqual((second.title, second.is_done), ("次", False))
+
+    def test_new_request_leaves_interrupted_work(self):
+        self.start_plan()
+        self.plan.note_request()
+        self.start_plan()  # 同じ一覧の送り直しは続きとみなす
+        self.assertEqual(len(self.plan.works), 1)
+        self.plan.note_request()
+        self.plan.apply("TodoWrite", {"todos": [{"content": "x", "status": "completed"}]})
+        self.assertEqual([w.is_done for w in self.plan.works], [False, True])
+
+    def summary_of_works(self):
+        return [([s.text for s in w.steps], w.is_done, w.recap) for w in self.plan.works]
+
+    def test_wrap_up_of_unplanned_request_does_not_finish_older_plan(self):
+        self.plan.apply(UPDATE, {"items": [{"content": "a"}]}, "1", 10)
+        self.plan.note_request()
+        self.plan.apply(WRAP_UP, {"recap": "別の結果"}, "2", 20)
+        self.assertEqual(self.summary_of_works(), [(["a"], False, "")])
+        self.assertEqual((self.plan.recap, self.plan.works[0].updated), ("別の結果", 10))
+
+    def test_plan_resumed_after_message_is_finished_by_wrap_up(self):
+        self.start_plan()
+        self.plan.note_request()
+        self.plan.apply(UPDATE, {"advance": True})
+        self.plan.apply(WRAP_UP, {"recap": "結果"})
+        ((_, is_done, recap),) = self.summary_of_works()
+        self.assertEqual((is_done, recap), (True, "結果"))
+
+    def test_empty_list_keeps_finished_work(self):
+        self.plan.apply("TodoWrite", {"todos": [{"content": "a", "status": "completed"}]})
+        for _ in range(2):
+            self.plan.apply("TodoWrite", {"todos": []})
+            self.assertEqual(self.summary_of_works(), [(["a"], True, "")])
+            self.plan.note_request()
+
+    def test_tasks_are_split_by_request(self):
+        self.plan.apply("TaskCreate", {"subject": "a"}, "1", 10)
+        self.plan.note_request()
+        self.plan.apply("TaskCreate", {"subject": "b"}, "2", 20)
+        self.plan.apply("TaskCreate", {"subject": "c"}, "3", 30)
+        self.plan.apply("TaskUpdate", {"taskId": "1", "status": "completed"}, "4", 40)
+        self.assertEqual(self.summary_of_works(), [(["a"], True, ""), (["b", "c"], False, "")])
+        self.assertEqual([w.updated for w in self.plan.works], [40, 30])
+
+    def test_deleted_tasks_do_not_count(self):
+        for subject in "ab":
+            self.plan.apply("TaskCreate", {"subject": subject})
+        self.plan.apply("TaskUpdate", {"taskId": "1", "status": "deleted"})
+        self.plan.apply("TaskUpdate", {"taskId": "2", "status": "completed"})
+        self.assertEqual(self.summary_of_works(), [(["b"], True, "")])
+        self.plan.apply("TaskUpdate", {"taskId": "2", "status": "deleted"})
+        self.assertEqual(self.plan.works, [])
+
+    def test_task_after_wrap_up_starts_new_work(self):
+        self.plan.apply("TaskCreate", {"subject": "a"})
+        self.plan.apply(WRAP_UP, {"recap": "結果"})
+        self.plan.apply("TaskCreate", {"subject": "b"})
+        self.plan.apply("TaskUpdate", {"taskId": 2, "status": "in_progress"})
+        self.assertEqual(self.summary_of_works(), [(["a"], True, "結果"), (["b"], False, "")])
+        self.assertEqual(self.plan.current, "b")
+
     def test_malformed_arguments_are_ignored(self):
         self.start_plan()
         self.plan.apply(UPDATE, {"items": "bad", "done": None, "start": {}})
         self.assertEqual(len(self.plan.steps), 3)
+
+
+class RequestTest(TestCase):
+    def test_only_messages_written_by_user_are_requests(self):
+        def row(content, **extra):
+            return {"type": "user", "message": {"content": content}, **extra}
+
+        self.assertTrue(sources.is_request(row("直して")))
+        self.assertTrue(sources.is_request(row([{"type": "text"}], origin={"kind": "human"})))
+        for other in (
+            row([{"type": "tool_result"}]),
+            row("x", isMeta=True),
+            row("x", isCompactSummary=True),
+            row("x", origin={"kind": "task-notification"}),
+            {"type": "user"},
+        ):
+            with self.subTest(other):
+                self.assertFalse(sources.is_request(other))
 
 
 class TranscriptTest(FakeHomeTest):

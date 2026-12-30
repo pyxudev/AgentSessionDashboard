@@ -190,12 +190,26 @@ select:hover { border-color: var(--accent); }
 @container (max-width: 400px) { .columns { grid-template-columns: minmax(0, 1fr); } }
 .callout { padding: 10px 14px; border: 1px solid var(--critical); border-radius: 8px; font-weight: 600; }
 
-/* プランは文が長いので横幅いっぱいに置き、残りを横に並べる。 */
+.overview { display: grid; gap: 12px; margin-bottom: 16px; }
+.overview:empty { display: none; }
+.prose { white-space: pre-line; }
+.about .facts { margin-top: 8px; }
+.block.works .value { font-size: 16px; }
+.work-list > li { border-top: 1px solid var(--line); }
+.work-list > li:first-child { border-top: 0; }
+.work-list summary { display: block; position: relative; padding: 8px 0 8px 26px; cursor: pointer; }
+.work-list summary::before { content: "✓"; position: absolute; left: 0; width: 1em; text-align: center; color: var(--accent); }
+.work-list [data-state="working"] summary::before { content: "▶"; color: var(--good); }
+.work-list [data-state="stopped"] summary::before { content: "■"; color: var(--muted); }
+.work-list summary:hover .work-title { text-decoration: underline; }
+.work-list details[open] .work-title { font-weight: 700; }
+.work-title { display: block; line-height: 1.55; }
+.work-body { display: grid; gap: 8px; padding: 0 0 12px 26px; }
+
 .block { padding: 14px 16px; background: var(--inset); border-radius: 10px; }
-.block.plan { grid-column: 1 / -1; }
 .block h5 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 12px; margin-bottom: 6px; }
 .block .value { font-size: 14px; font-variant-numeric: tabular-nums; }
-.block.plan .value, .block.context .value { font-size: 20px; line-height: 1.2; }
+.block.context .value { font-size: 20px; line-height: 1.2; }
 
 .meter { height: 8px; margin: 6px 0 10px; background: var(--track); border-radius: 4px; overflow: hidden; }
 .meter > div { height: 100%; background: var(--accent); border-radius: 4px; }

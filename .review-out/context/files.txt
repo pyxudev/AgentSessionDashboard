@@ -1,0 +1,12 @@
+M	README.md
+M	agent_dashboard/model.py
+M	agent_dashboard/render.py
+M	agent_dashboard/sources.py
+M	agent_dashboard/web/app.css
+M	agent_dashboard/web/app.js
+M	agent_dashboard/web/i18n.js
+M	tests/test_model.py
+M	tests/test_sources.py
+M	tests/test_web.py
+A	agent_dashboard/about.py
+A	tests/test_about.py

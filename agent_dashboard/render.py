@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import unicodedata
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from . import model
 from .model import Project, Session
-from .sources import Subagent
+from .sources import Subagent, Work
 from .status_store import AUTOMATIC_LABEL, UNSET, label
 
 STATE_COLORS = {
@@ -27,6 +28,8 @@ STATUS_COLORS = {
     "completed": "34",
 }
 STEP_MARKS = {"completed": "✔", "in_progress": "▶"}
+WORK_MARKS = {model.DONE: "✔", model.WORKING: "▶", model.STOPPED: "■"}
+WORKS_IN_DETAIL = 10
 SESSIONS_PER_PROJECT = 5
 CONTEXT_WARNING_RATIO = 0.8
 
@@ -124,12 +127,32 @@ class Renderer:
         return "\n".join(lines)
 
     def project_detail(self, project: Project) -> str:
-        lines = [self._heading(project)]
+        lines = [self._heading(project), *self._overview(project)]
         if not project.sessions:
             lines.append("  セッションはありません")
         for session in project.sessions:
             lines += ["", *self._session_detail(session)]
         return "\n".join(lines)
+
+    def _overview(self, project: Project) -> list[str]:
+        lines = []
+        if project.about:
+            lines += [f"  {clean(line)}" for line in project.about.text.splitlines()]
+        works = project.works
+        if works:
+            done = sum(state == model.DONE for _, state in works)
+            lines += ["", f"  プロジェクト全体のプラン 完了 {done} / {len(works)} 件"]
+            lines += [
+                f"    {WORK_MARKS[state]} {fit(work_title(work), self.width - 20).rstrip()}"
+                f"  {relative_time(work.updated, self.now)}"
+                for work, state in works[:WORKS_IN_DETAIL]
+            ]
+            if len(works) > WORKS_IN_DETAIL:
+                lines.append(f"    ほか {len(works) - WORKS_IN_DETAIL} 件")
+        summary, _ = project.summary
+        if summary:
+            lines += ["", f"  直近の要約: {clean(summary)}"]
+        return lines
 
     def _paint(self, text: str, code: str) -> str:
         return f"\x1b[{code}m{text}\x1b[0m" if self.color else text
@@ -208,8 +231,8 @@ class Renderer:
             )
         if session.needs_action:
             facts.append(("必要な対応", session.needs_action))
-        if session.summary:
-            facts.append(("直近の要約", session.summary))
+        if summary := session.latest_summary[0]:
+            facts.append(("直近の要約", summary))
         lines = [f"  {self._state(session)} {self._paint(clean(session.title), '1')}"]
         lines.append(self._paint(f"    ID {clean(session.id)}", "90"))
         lines += [f"    {fit(name, 16)}{clean(value)}" for name, value in facts]
@@ -224,6 +247,10 @@ class Renderer:
                 if session.is_subagent_active(agent)
             ]
         return lines
+
+
+def work_title(work: Work) -> str:
+    return work.title or (work.steps[0].text if work.steps else "")
 
 
 def iso_time(timestamp: float) -> str | None:
@@ -276,11 +303,24 @@ def session_json(session: Session) -> dict:
             "items": [subagent_json(session, agent) for agent in session.subagents],
         },
         "needs_action": session.needs_action or None,
-        "summary": session.summary or None,
+        "summary": session.latest_summary[0] or None,
+    }
+
+
+def work_json(work: Work, state: str) -> dict:
+    return {
+        "id": work.id,
+        "title": work_title(work),
+        "state": state,
+        "started": iso_time(work.started),
+        "updated": iso_time(work.updated),
+        "recap": work.recap or None,
+        "steps": [{"text": s.text, "status": s.status} for s in work.steps],
     }
 
 
 def project_json(project: Project) -> dict:
+    summary, summary_at = project.summary
     return {
         "name": project.name,
         # name は同名のプロジェクトを区別するため、親フォルダーが付くことがある。
@@ -289,6 +329,12 @@ def project_json(project: Project) -> dict:
         "status": project.status,
         "status_label": label(project.status),
         "status_automatic": project.automatic,
+        "about": asdict(project.about) if project.about else None,
+        "summary": summary or None,
+        "summary_at": iso_time(summary_at),
+        "first_activity": iso_time(project.first_activity),
         "last_activity": iso_time(project.last_activity),
+        "edited_files": len(project.edited_files),
+        "works": [work_json(work, state) for work, state in project.works],
         "sessions": [session_json(session) for session in project.sessions],
     }

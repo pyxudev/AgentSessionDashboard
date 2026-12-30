@@ -8,7 +8,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import sources
-from .sources import DesktopSession, LiveProcess, Notice, PlanStep, Subagent, Transcript
+from .about import About, read_about
+from .sources import (
+    DesktopSession,
+    LiveProcess,
+    Notice,
+    PlanStep,
+    Subagent,
+    Transcript,
+    Work,
+)
 from .status_store import UNSET, ManualStatus
 
 WORKING, NEEDS_INPUT, REVIEW, IDLE, DONE, STOPPED, ARCHIVED = (
@@ -69,7 +78,13 @@ class Session:
     model: str = ""
     branch: str = ""
     last_activity: float = 0
+    first_activity: float = 0
     last_edit: float = 0
+    edited_files: set[str] = field(default_factory=set)
+    works: list[Work] = field(default_factory=list)
+    recap: str = ""
+    recap_at: float = 0
+    is_recap_latest: bool = False
     context_tokens: int = 0
     compactions: int = 0
     plan: list[PlanStep] = field(default_factory=list)
@@ -79,6 +94,13 @@ class Session:
     summary: str = ""
     needs_action: str = ""
     subagents: list[Subagent] = field(default_factory=list)
+
+    @property
+    def latest_summary(self) -> tuple[str, float]:
+        """直近の (要約, 時刻)。アプリの要約は最新の応答に対する短いもの。"""
+        if self.recap and (self.is_recap_latest or not self.summary):
+            return self.recap, self.recap_at
+        return self.summary, self.last_activity
 
     @property
     def context_ratio(self) -> float | None:
@@ -107,6 +129,41 @@ class Project:
     status: str
     sessions: list[Session]
     automatic: bool = True
+    about: About | None = None
+
+    @property
+    def first_activity(self) -> float:
+        return min((s.first_activity for s in self.sessions if s.first_activity), default=0)
+
+    @property
+    def edited_files(self) -> set[str]:
+        return set().union(*(s.edited_files for s in self.sessions))
+
+    @property
+    def works(self) -> list[tuple[Work, str]]:
+        """全セッションの (作業, 状態)。新しい順。"""
+        found: dict[str, tuple[Work, str]] = {}
+        for session in self.sessions:
+            for work in session.works:
+                latest = session.works[-1]
+                # Task 系では、次の依頼の計画を立てた後に、前の計画へ戻ることがある。
+                is_resumed = work.updated > latest.started and not work.is_done
+                is_current = not work.closed and (work is latest or is_resumed)
+                if is_current and session.state in (WORKING, NEEDS_INPUT):
+                    state = WORKING
+                else:
+                    state = DONE if work.is_done else STOPPED
+                # 分岐したセッションは元の記録を複製するため、同じ呼び出しは 1 件にする。
+                known = found.get(work.id)
+                if not known or work.updated > known[0].updated:
+                    found[work.id] = (work, state)
+        return sorted(found.values(), key=lambda pair: pair[0].started, reverse=True)
+
+    @property
+    def summary(self) -> tuple[str, float]:
+        """直近の (要約, 時刻)。"""
+        found = [s.latest_summary for s in self.sessions if s.latest_summary[0]]
+        return max(found, key=lambda pair: pair[1], default=("", 0))
 
     @property
     def last_activity(self) -> float:
@@ -165,7 +222,7 @@ def build_session(
     live: LiveProcess | None,
     desktop: DesktopSession | None,
     subagents: list[Subagent],
-    last_edit: float = 0,
+    earlier: list[Transcript],
 ) -> Session:
     cwd = (
         (desktop.cwd if desktop else "")
@@ -194,7 +251,18 @@ def build_session(
         running=live is not None,
         process_started=live.started_at if live else 0,
         subagents=subagents,
-        last_edit=last_edit,
+    )
+    # 会話 ID を切り替えた場合は、切り替える前の記録も同じ作業として数える。
+    history = [*earlier, *([transcript] if transcript else [])]
+    for part in history:
+        session.last_edit = max(session.last_edit, part.last_edit)
+        session.edited_files |= part.edited_files
+        session.works += part.plan.works
+        session.is_recap_latest = part.plan.is_recap_latest
+        if part.plan.recap_at >= session.recap_at:
+            session.recap, session.recap_at = part.plan.recap, part.plan.recap_at
+    session.first_activity = min(
+        (part.first_activity for part in history if part.first_activity), default=0
     )
     if desktop:
         session.model = desktop.model
@@ -252,7 +320,10 @@ class Dashboard:
         for path, sessions in grouped.items():
             status, automatic = decide_status(manual.get(path), sessions, now)
             sessions.sort(key=lambda s: (order.index(s.state), -s.last_activity))
-            projects.append(Project(path, names[path], status, sessions, automatic))
+            about = read_about(Path(path), self.warnings)
+            projects.append(
+                Project(path, names[path], status, sessions, automatic, about)
+            )
         return sorted(projects, key=lambda p: p.last_activity, reverse=True)
 
     def _sessions(self) -> list[Session]:
@@ -262,12 +333,14 @@ class Dashboard:
         transcripts = self._refresh_transcripts()
         # アプリの 1 セッションが会話 ID を切り替えた場合、古い ID は同じ作業の過去分。
         superseded = {i for row in desktop_rows for i in row.prior_ids} - set(desktop)
-        # ステータスの判定には、切り替える前の会話での編集も含める。
-        edits = {i: transcript.last_edit for i, transcript in transcripts.items()}
-        for row in desktop_rows:
-            edits[row.session_id] = max(
-                edits.get(i, 0) for i in (row.session_id, *row.prior_ids)
-            )
+        earlier = {
+            row.session_id: [
+                transcripts[i]
+                for i in row.prior_ids
+                if i in transcripts and i != row.session_id
+            ]
+            for row in desktop_rows
+        }
         ids = (set(transcripts) | set(live) | set(desktop)) - superseded
         return [
             build_session(
@@ -278,7 +351,7 @@ class Dashboard:
                 sources.read_subagents(transcripts[session_id].path, self.warnings)
                 if session_id in transcripts
                 else [],
-                edits.get(session_id, 0),
+                earlier.get(session_id, []),
             )
             for session_id in sorted(ids)
         ]

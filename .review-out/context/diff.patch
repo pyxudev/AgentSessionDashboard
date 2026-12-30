@@ -1,0 +1,1251 @@
+diff --git a/README.md b/README.md
+index 0e676a9..2869d59 100644
+--- a/README.md
++++ b/README.md
+@@ -25,7 +25,10 @@ Python 3.11 以降の標準ライブラリだけで動きます。外部への
+ `./asd web` を実行し、表示された URL を開きます。3 秒ごとに更新され、`Ctrl+C` で終了します。
+ 待たずに読み込むときは、画面上部の「更新」を押します。
+ 
+-- 稼働中のエージェント、現在のプラン、サブエージェントの作業、コンテキスト使用率を表示します。
++- 稼働中のエージェント、サブエージェントの作業、コンテキスト使用率を表示します。
++- カードには、プロジェクトの説明、直近の要約、プロジェクト全体のプランが常に出ます。
++  - **説明**: フォルダーの `README.ja.md`、`README.md`、`package.json`、`pyproject.toml` の順に探し、最初に見つかったものを使います。README は導入文と、概要や機能の節だけです。フォルダーの外を指すリンクは読みません。どれもなければ最初の作業を出します。
++  - **全体のプラン**: 全セッションの作業計画を、依頼ごとに新しい順で並べます。作業中のものは手順が開いた状態で出ます。ほかも押すと、手順と結果が開きます。これまでに頼んだ作業の記録なので、まだ頼んでいない予定は含みません。
+ - プロジェクトは 2 列のカードで並びます(狭い画面では 1 列)。カード右上に現在のステータスが出ます。「（自動）」は自動判定の結果で、一覧から選ぶと手動の設定になります。「ステータス自動更新」を選ぶと自動判定に戻ります。CLI と同じ場所に保存されます。
+ - 右上の太陽と月のスイッチでライト・ダークを、JP / EN ボタンで表示言語を切り替えられます。選択はブラウザーに保存されます。
+   テーマは、切り替えるまで OS の設定に合わせます。
+diff --git a/agent_dashboard/model.py b/agent_dashboard/model.py
+index 42a3d9b..ba44afb 100644
+--- a/agent_dashboard/model.py
++++ b/agent_dashboard/model.py
+@@ -8,7 +8,16 @@ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+ from . import sources
+-from .sources import DesktopSession, LiveProcess, Notice, PlanStep, Subagent, Transcript
++from .about import About, read_about
++from .sources import (
++    DesktopSession,
++    LiveProcess,
++    Notice,
++    PlanStep,
++    Subagent,
++    Transcript,
++    Work,
++)
+ from .status_store import UNSET, ManualStatus
+ 
+ WORKING, NEEDS_INPUT, REVIEW, IDLE, DONE, STOPPED, ARCHIVED = (
+@@ -69,7 +78,13 @@ class Session:
+     model: str = ""
+     branch: str = ""
+     last_activity: float = 0
++    first_activity: float = 0
+     last_edit: float = 0
++    edited_files: set[str] = field(default_factory=set)
++    works: list[Work] = field(default_factory=list)
++    recap: str = ""
++    recap_at: float = 0
++    is_recap_latest: bool = False
+     context_tokens: int = 0
+     compactions: int = 0
+     plan: list[PlanStep] = field(default_factory=list)
+@@ -80,6 +95,13 @@ class Session:
+     needs_action: str = ""
+     subagents: list[Subagent] = field(default_factory=list)
+ 
++    @property
++    def latest_summary(self) -> tuple[str, float]:
++        """直近の (要約, 時刻)。アプリの要約は最新の応答に対する短いもの。"""
++        if self.recap and (self.is_recap_latest or not self.summary):
++            return self.recap, self.recap_at
++        return self.summary, self.last_activity
++
+     @property
+     def context_ratio(self) -> float | None:
+         if not self.context_tokens:
+@@ -107,6 +129,41 @@ class Project:
+     status: str
+     sessions: list[Session]
+     automatic: bool = True
++    about: About | None = None
++
++    @property
++    def first_activity(self) -> float:
++        return min((s.first_activity for s in self.sessions if s.first_activity), default=0)
++
++    @property
++    def edited_files(self) -> set[str]:
++        return set().union(*(s.edited_files for s in self.sessions))
++
++    @property
++    def works(self) -> list[tuple[Work, str]]:
++        """全セッションの (作業, 状態)。新しい順。"""
++        found: dict[str, tuple[Work, str]] = {}
++        for session in self.sessions:
++            for work in session.works:
++                latest = session.works[-1]
++                # Task 系では、次の依頼の計画を立てた後に、前の計画へ戻ることがある。
++                is_resumed = work.updated > latest.started and not work.is_done
++                is_current = not work.closed and (work is latest or is_resumed)
++                if is_current and session.state in (WORKING, NEEDS_INPUT):
++                    state = WORKING
++                else:
++                    state = DONE if work.is_done else STOPPED
++                # 分岐したセッションは元の記録を複製するため、同じ呼び出しは 1 件にする。
++                known = found.get(work.id)
++                if not known or work.updated > known[0].updated:
++                    found[work.id] = (work, state)
++        return sorted(found.values(), key=lambda pair: pair[0].started, reverse=True)
++
++    @property
++    def summary(self) -> tuple[str, float]:
++        """直近の (要約, 時刻)。"""
++        found = [s.latest_summary for s in self.sessions if s.latest_summary[0]]
++        return max(found, key=lambda pair: pair[1], default=("", 0))
+ 
+     @property
+     def last_activity(self) -> float:
+@@ -165,7 +222,7 @@ def build_session(
+     live: LiveProcess | None,
+     desktop: DesktopSession | None,
+     subagents: list[Subagent],
+-    last_edit: float = 0,
++    earlier: list[Transcript],
+ ) -> Session:
+     cwd = (
+         (desktop.cwd if desktop else "")
+@@ -194,7 +251,18 @@ def build_session(
+         running=live is not None,
+         process_started=live.started_at if live else 0,
+         subagents=subagents,
+-        last_edit=last_edit,
++    )
++    # 会話 ID を切り替えた場合は、切り替える前の記録も同じ作業として数える。
++    history = [*earlier, *([transcript] if transcript else [])]
++    for part in history:
++        session.last_edit = max(session.last_edit, part.last_edit)
++        session.edited_files |= part.edited_files
++        session.works += part.plan.works
++        session.is_recap_latest = part.plan.is_recap_latest
++        if part.plan.recap_at >= session.recap_at:
++            session.recap, session.recap_at = part.plan.recap, part.plan.recap_at
++    session.first_activity = min(
++        (part.first_activity for part in history if part.first_activity), default=0
+     )
+     if desktop:
+         session.model = desktop.model
+@@ -252,7 +320,10 @@ class Dashboard:
+         for path, sessions in grouped.items():
+             status, automatic = decide_status(manual.get(path), sessions, now)
+             sessions.sort(key=lambda s: (order.index(s.state), -s.last_activity))
+-            projects.append(Project(path, names[path], status, sessions, automatic))
++            about = read_about(Path(path), self.warnings)
++            projects.append(
++                Project(path, names[path], status, sessions, automatic, about)
++            )
+         return sorted(projects, key=lambda p: p.last_activity, reverse=True)
+ 
+     def _sessions(self) -> list[Session]:
+@@ -262,12 +333,14 @@ class Dashboard:
+         transcripts = self._refresh_transcripts()
+         # アプリの 1 セッションが会話 ID を切り替えた場合、古い ID は同じ作業の過去分。
+         superseded = {i for row in desktop_rows for i in row.prior_ids} - set(desktop)
+-        # ステータスの判定には、切り替える前の会話での編集も含める。
+-        edits = {i: transcript.last_edit for i, transcript in transcripts.items()}
+-        for row in desktop_rows:
+-            edits[row.session_id] = max(
+-                edits.get(i, 0) for i in (row.session_id, *row.prior_ids)
+-            )
++        earlier = {
++            row.session_id: [
++                transcripts[i]
++                for i in row.prior_ids
++                if i in transcripts and i != row.session_id
++            ]
++            for row in desktop_rows
++        }
+         ids = (set(transcripts) | set(live) | set(desktop)) - superseded
+         return [
+             build_session(
+@@ -278,7 +351,7 @@ class Dashboard:
+                 sources.read_subagents(transcripts[session_id].path, self.warnings)
+                 if session_id in transcripts
+                 else [],
+-                edits.get(session_id, 0),
++                earlier.get(session_id, []),
+             )
+             for session_id in sorted(ids)
+         ]
+diff --git a/agent_dashboard/render.py b/agent_dashboard/render.py
+index c69c6ba..d6bf35f 100644
+--- a/agent_dashboard/render.py
++++ b/agent_dashboard/render.py
+@@ -3,12 +3,13 @@
+ from __future__ import annotations
+ 
+ import unicodedata
++from dataclasses import asdict
+ from datetime import datetime
+ from pathlib import Path
+ 
+ from . import model
+ from .model import Project, Session
+-from .sources import Subagent
++from .sources import Subagent, Work
+ from .status_store import AUTOMATIC_LABEL, UNSET, label
+ 
+ STATE_COLORS = {
+@@ -27,6 +28,8 @@ STATUS_COLORS = {
+     "completed": "34",
+ }
+ STEP_MARKS = {"completed": "✔", "in_progress": "▶"}
++WORK_MARKS = {model.DONE: "✔", model.WORKING: "▶", model.STOPPED: "■"}
++WORKS_IN_DETAIL = 10
+ SESSIONS_PER_PROJECT = 5
+ CONTEXT_WARNING_RATIO = 0.8
+ 
+@@ -124,13 +127,33 @@ class Renderer:
+         return "\n".join(lines)
+ 
+     def project_detail(self, project: Project) -> str:
+-        lines = [self._heading(project)]
++        lines = [self._heading(project), *self._overview(project)]
+         if not project.sessions:
+             lines.append("  セッションはありません")
+         for session in project.sessions:
+             lines += ["", *self._session_detail(session)]
+         return "\n".join(lines)
+ 
++    def _overview(self, project: Project) -> list[str]:
++        lines = []
++        if project.about:
++            lines += [f"  {clean(line)}" for line in project.about.text.splitlines()]
++        works = project.works
++        if works:
++            done = sum(state == model.DONE for _, state in works)
++            lines += ["", f"  プロジェクト全体のプラン 完了 {done} / {len(works)} 件"]
++            lines += [
++                f"    {WORK_MARKS[state]} {fit(work_title(work), self.width - 20).rstrip()}"
++                f"  {relative_time(work.updated, self.now)}"
++                for work, state in works[:WORKS_IN_DETAIL]
++            ]
++            if len(works) > WORKS_IN_DETAIL:
++                lines.append(f"    ほか {len(works) - WORKS_IN_DETAIL} 件")
++        summary, _ = project.summary
++        if summary:
++            lines += ["", f"  直近の要約: {clean(summary)}"]
++        return lines
++
+     def _paint(self, text: str, code: str) -> str:
+         return f"\x1b[{code}m{text}\x1b[0m" if self.color else text
+ 
+@@ -208,8 +231,8 @@ class Renderer:
+             )
+         if session.needs_action:
+             facts.append(("必要な対応", session.needs_action))
+-        if session.summary:
+-            facts.append(("直近の要約", session.summary))
++        if summary := session.latest_summary[0]:
++            facts.append(("直近の要約", summary))
+         lines = [f"  {self._state(session)} {self._paint(clean(session.title), '1')}"]
+         lines.append(self._paint(f"    ID {clean(session.id)}", "90"))
+         lines += [f"    {fit(name, 16)}{clean(value)}" for name, value in facts]
+@@ -226,6 +249,10 @@ class Renderer:
+         return lines
+ 
+ 
++def work_title(work: Work) -> str:
++    return work.title or (work.steps[0].text if work.steps else "")
++
++
+ def iso_time(timestamp: float) -> str | None:
+     if not timestamp:
+         return None
+@@ -276,11 +303,24 @@ def session_json(session: Session) -> dict:
+             "items": [subagent_json(session, agent) for agent in session.subagents],
+         },
+         "needs_action": session.needs_action or None,
+-        "summary": session.summary or None,
++        "summary": session.latest_summary[0] or None,
++    }
++
++
++def work_json(work: Work, state: str) -> dict:
++    return {
++        "id": work.id,
++        "title": work_title(work),
++        "state": state,
++        "started": iso_time(work.started),
++        "updated": iso_time(work.updated),
++        "recap": work.recap or None,
++        "steps": [{"text": s.text, "status": s.status} for s in work.steps],
+     }
+ 
+ 
+ def project_json(project: Project) -> dict:
++    summary, summary_at = project.summary
+     return {
+         "name": project.name,
+         # name は同名のプロジェクトを区別するため、親フォルダーが付くことがある。
+@@ -289,6 +329,12 @@ def project_json(project: Project) -> dict:
+         "status": project.status,
+         "status_label": label(project.status),
+         "status_automatic": project.automatic,
++        "about": asdict(project.about) if project.about else None,
++        "summary": summary or None,
++        "summary_at": iso_time(summary_at),
++        "first_activity": iso_time(project.first_activity),
+         "last_activity": iso_time(project.last_activity),
++        "edited_files": len(project.edited_files),
++        "works": [work_json(work, state) for work, state in project.works],
+         "sessions": [session_json(session) for session in project.sessions],
+     }
+diff --git a/agent_dashboard/sources.py b/agent_dashboard/sources.py
+index d6d5de2..3f4341b 100644
+--- a/agent_dashboard/sources.py
++++ b/agent_dashboard/sources.py
+@@ -112,24 +112,58 @@ class PlanStep:
+     status: str = "pending"
+ 
+ 
++@dataclass
++class Work:
++    """1 つの依頼に対して立てた計画と、その結果。"""
++
++    id: str
++    title: str
++    started: float
++    updated: float
++    steps: list[PlanStep] = field(default_factory=list)
++    recap: str = ""
++    closed: bool = False
++
++    @property
++    def is_done(self) -> bool:
++        return all(step.status == "completed" for step in self.steps)
++
++
+ class Plan:
+-    """作業計画ツールの呼び出しを順に適用し、最新の計画を復元する。"""
++    """作業計画ツールの呼び出しを順に適用し、依頼ごとの計画を復元する。"""
+ 
+     def __init__(self) -> None:
+-        self.steps: list[PlanStep] = []
+-        self._built_from_tasks = False
+-
+-    def apply(self, tool: str, args: dict) -> None:
++        self.works: list[Work] = []
++        self.recap = ""
++        self.recap_at = 0.0
++        self.is_recap_latest = False  # 結果の後に、次の依頼が来ていない
++        # taskId は依頼をまたぐ通し番号なので、作業ごとの手順とは別に対応を持つ。
++        self._tasks: list[tuple[Work, PlanStep]] = []
++        self._has_new_request = False
++
++    def note_request(self) -> None:
++        """利用者の新しい依頼。次に立てる計画は、前の計画の修正ではない。"""
++        self._has_new_request = True
++        self.is_recap_latest = False
++        if self.works and self.works[-1].is_done:
++            self.works[-1].closed = True
++
++    def apply(self, tool: str, args: dict, call_id: str = "", timestamp: float = 0) -> None:
+         if tool.endswith("ccd_turn__update_plan"):
+-            self._update_plan(args)
++            self._update_plan(args, call_id, timestamp)
+         elif tool.endswith("ccd_turn__wrap_up"):
+-            self._mark_all_completed()
++            self._wrap_up(args, timestamp)
+         elif tool == "TodoWrite":
+-            self._replace(as_list(args.get("todos")))
++            self._replace(as_list(args.get("todos")), "", call_id, timestamp)
+         elif tool == "TaskCreate":
+-            self._create_task(args)
++            self._create_task(args, call_id, timestamp)
+         elif tool == "TaskUpdate":
+-            self._update_task(args)
++            self._update_task(args, timestamp)
++
++    @property
++    def steps(self) -> list[PlanStep]:
++        """最新の計画の手順。"""
++        return self.works[-1].steps if self.works else []
+ 
+     @property
+     def done(self) -> int:
+@@ -143,27 +177,49 @@ class Plan:
+                     return step.text
+         return ""
+ 
+-    def _replace(self, items: list) -> None:
+-        self._built_from_tasks = False
+-        self.steps = [
++    def _touch(self, work: Work, timestamp: float) -> None:
++        """計画が進んだ。依頼の後でも、最新の計画が進んだなら、その続きをしている。"""
++        if not work.closed:
++            work.updated = timestamp
++        if work is self.works[-1]:
++            self._has_new_request = False
++
++    def _replace(self, items: list, title: str, call_id: str, timestamp: float) -> None:
++        if not items:
++            return  # 一覧の片付け。済んだ作業の記録は残す。
++        steps = [
+             PlanStep(as_text(i.get("content")), as_text(i.get("status")) or "pending")
+             for i in map(as_dict, items)
+         ]
+-
+-    def _mark_all_completed(self) -> None:
+-        for step in self.steps:
+-            step.status = "completed"
++        latest = self.works[-1] if self.works else None
++        is_same_list = [s.text for s in self.steps] == [s.text for s in steps]
++        if latest and not latest.closed and (is_same_list or not self._has_new_request):
++            latest.steps = steps
++            latest.title = title or latest.title
++        else:
++            latest = Work(call_id, title, timestamp, timestamp, steps)
++            self.works.append(latest)
++        self._touch(latest, timestamp)
++
++    def _wrap_up(self, args: dict, timestamp: float) -> None:
++        recap = as_text(args.get("recap"))
++        if recap:
++            self.recap, self.recap_at = recap, timestamp
++            self.is_recap_latest = True
++        # 新しい依頼の後に計画が進んでいなければ、前の計画の結果ではない。
++        if self.works and not self.works[-1].closed and not self._has_new_request:
++            latest = self.works[-1]
++            latest.recap, latest.updated, latest.closed = recap, timestamp, True
++            for step in latest.steps:
++                step.status = "completed"
+ 
+     def _step(self, number: Any) -> PlanStep | None:
+-        try:
+-            index = int(number) - 1
+-        except (TypeError, ValueError):
+-            return None
++        index = parse_index(number)
+         return self.steps[index] if 0 <= index < len(self.steps) else None
+ 
+-    def _update_plan(self, args: dict) -> None:
+-        if as_list(args.get("items")):
+-            self._replace(args["items"])
++    def _update_plan(self, args: dict, call_id: str, timestamp: float) -> None:
++        self._replace(as_list(args.get("items")), as_text(args.get("intro")), call_id, timestamp)
++        before = [step.status for step in self.steps]
+         for number in as_list(args.get("done")):
+             if step := self._step(number):
+                 step.status = "completed"
+@@ -171,6 +227,8 @@ class Plan:
+             self._advance()
+         if step := self._step(args.get("start")):
+             step.status = "in_progress"
++        if before != [step.status for step in self.steps]:
++            self._touch(self.works[-1], timestamp)
+ 
+     def _advance(self) -> None:
+         for step in self.steps:
+@@ -182,18 +240,44 @@ class Plan:
+                 step.status = "in_progress"
+                 break
+ 
+-    def _create_task(self, args: dict) -> None:
+-        # Task 系は一括の置き換えがないため、全件完了後の作成を新しい計画とみなすと
+-        # taskId の連番がずれる。番号を保つために常に末尾へ追加する。
+-        if not self._built_from_tasks:
+-            self.steps = []
+-            self._built_from_tasks = True
+-        self.steps.append(PlanStep(as_text(args.get("subject"))))
++    def _create_task(self, args: dict, call_id: str, timestamp: float) -> None:
++        latest = self.works[-1] if self.works else None
++        continues = latest and self._tasks and self._tasks[-1][0] is latest
++        if not continues or latest.closed or self._has_new_request:
++            latest = Work(call_id, "", timestamp, timestamp)
++            self.works.append(latest)
++        step = PlanStep(as_text(args.get("subject")))
++        latest.steps.append(step)
++        self._tasks.append((latest, step))
++        self._touch(latest, timestamp)
++
++    def _update_task(self, args: dict, timestamp: float) -> None:
++        index = parse_index(args.get("taskId"))
++        status = as_text(args.get("status"))
++        if status and 0 <= index < len(self._tasks):
++            work, step = self._tasks[index]
++            step.status = status
++            self._touch(work, timestamp)
++
++
++def parse_index(number: Any) -> int:
++    """1 から始まる番号を添字にする。番号でなければ -1。"""
++    try:
++        return int(number) - 1
++    except (TypeError, ValueError):
++        return -1
++
+ 
+-    def _update_task(self, args: dict) -> None:
+-        step = self._step(args.get("taskId")) if self._built_from_tasks else None
+-        if step and as_text(args.get("status")):
+-            step.status = args["status"]
++def is_request(row: dict) -> bool:
++    """利用者が書いた依頼か。ツールの結果や自動の通知も同じ type で記録される。"""
++    if row.get("isMeta") is True or row.get("isCompactSummary") is True:
++        return False
++    if as_text(as_dict(row.get("origin")).get("kind")) not in ("", "human"):
++        return False
++    content = as_dict(row.get("message")).get("content")
++    if isinstance(content, str):
++        return bool(content.strip())
++    return any(as_dict(b).get("type") == "text" for b in as_list(content))
+ 
+ 
+ class Transcript:
+@@ -215,7 +299,9 @@ class Transcript:
+         self.compactions = 0
+         self.last_action = ""
+         self.last_activity = 0.0
++        self.first_activity = 0.0
+         self.last_edit = 0.0
++        self.edited_files: set[str] = set()
+         self.last_cwd = ""
+         self._launch_cwd = ""
+         self.bad_lines = 0
+@@ -251,6 +337,8 @@ class Transcript:
+             self._note_assistant(
+                 as_dict(row.get("message")), parse_timestamp(row.get("timestamp"))
+             )
++        elif kind == "user" and is_request(row):
++            self.plan.note_request()
+         elif kind == "custom-title":
+             self.title = as_text(row.get("customTitle")) or self.title
+         elif kind == "relocated":
+@@ -267,6 +355,7 @@ class Transcript:
+         if row.get("type") in ("user", "assistant"):
+             timestamp = parse_timestamp(row.get("timestamp"))
+             self.last_activity = max(self.last_activity, timestamp)
++            self.first_activity = self.first_activity or timestamp
+ 
+     def _note_cwd(self, cwd: str) -> None:
+         if not cwd:
+@@ -287,13 +376,14 @@ class Transcript:
+             if block.get("type") == "tool_use":
+                 self.last_action = describe_action(block)
+                 name, args = as_text(block.get("name")), as_dict(block.get("input"))
+-                self.plan.apply(name, args)
+-                if name in EDIT_TOOLS and self._is_project_file(args):
++                self.plan.apply(name, args, as_text(block.get("id")), timestamp)
++                path = as_text(args.get("file_path")) or as_text(args.get("notebook_path"))
++                if name in EDIT_TOOLS and self._is_project_file(path):
+                     self.last_edit = max(self.last_edit, timestamp)
++                    self.edited_files.add(path)
+ 
+-    def _is_project_file(self, args: dict) -> bool:
++    def _is_project_file(self, path: str) -> bool:
+         """メモや一時ファイルなど、プロジェクトの外への書き込みを除く。"""
+-        path = as_text(args.get("file_path")) or as_text(args.get("notebook_path"))
+         return bool(self.cwd) and Path(path).is_relative_to(self.cwd)
+ 
+ 
+diff --git a/agent_dashboard/web/app.css b/agent_dashboard/web/app.css
+index c1fb534..b9aff2d 100644
+--- a/agent_dashboard/web/app.css
++++ b/agent_dashboard/web/app.css
+@@ -190,12 +190,26 @@ select:hover { border-color: var(--accent); }
+ @container (max-width: 400px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+ .callout { padding: 10px 14px; border: 1px solid var(--critical); border-radius: 8px; font-weight: 600; }
+ 
+-/* プランは文が長いので横幅いっぱいに置き、残りを横に並べる。 */
++.overview { display: grid; gap: 12px; margin-bottom: 16px; }
++.overview:empty { display: none; }
++.prose { white-space: pre-line; }
++.about .facts { margin-top: 8px; }
++.block.works .value { font-size: 16px; }
++.work-list > li { border-top: 1px solid var(--line); }
++.work-list > li:first-child { border-top: 0; }
++.work-list summary { display: block; position: relative; padding: 8px 0 8px 26px; cursor: pointer; }
++.work-list summary::before { content: "✓"; position: absolute; left: 0; width: 1em; text-align: center; color: var(--accent); }
++.work-list [data-state="working"] summary::before { content: "▶"; color: var(--good); }
++.work-list [data-state="stopped"] summary::before { content: "■"; color: var(--muted); }
++.work-list summary:hover .work-title { text-decoration: underline; }
++.work-list details[open] .work-title { font-weight: 700; }
++.work-title { display: block; line-height: 1.55; }
++.work-body { display: grid; gap: 8px; padding: 0 0 12px 26px; }
++
+ .block { padding: 14px 16px; background: var(--inset); border-radius: 10px; }
+-.block.plan { grid-column: 1 / -1; }
+ .block h5 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 12px; margin-bottom: 6px; }
+ .block .value { font-size: 14px; font-variant-numeric: tabular-nums; }
+-.block.plan .value, .block.context .value { font-size: 20px; line-height: 1.2; }
++.block.context .value { font-size: 20px; line-height: 1.2; }
+ 
+ .meter { height: 8px; margin: 6px 0 10px; background: var(--track); border-radius: 4px; overflow: hidden; }
+ .meter > div { height: 100%; background: var(--accent); border-radius: 4px; }
+diff --git a/agent_dashboard/web/app.js b/agent_dashboard/web/app.js
+index bdc45ad..66c7e4a 100644
+--- a/agent_dashboard/web/app.js
++++ b/agent_dashboard/web/app.js
+@@ -4,6 +4,7 @@ const REFRESH_MS = 3000;
+ const REFRESH_FEEDBACK_MS = 500;
+ const AGENTS_SHOWN = 3;
+ const SESSIONS_SHOWN = 3;
++const WORKS_SHOWN = 5;
+ const HIGH_CONTEXT = 0.8;
+ const ICONS = {
+   needs_input: "!", working: "▶", review: "◆", idle: "○",
+@@ -133,13 +134,12 @@ function block(name, title, value, ...children) {
+     h("h5", {}, h("span", {}, title), value && h("span", { class: "value" }, value)), ...children);
+ }
+ 
+-function planBlock(session) {
+-  const { steps, done, total } = session.progress;
+-  return block("plan", t("plan"), total ? `${done} / ${total}` : null,
+-    total ? meter(t("plan.meter"), done / total) : h("p", { class: "muted" }, t("plan.none")),
+-    h("ol", { class: "steps" }, steps.map((step) => h("li", { "data-status": step.status },
+-      h("span", {}, step.text,
+-        h("span", { class: "visually-hidden" }, ` (${t(`step.${step.status}`)})`))))));
++// 終わった作業に残る「進行中」は、もう動いていないので未着手と同じ印にする。
++function stepList(steps, isLive) {
++  const shown = (status) => (!isLive && status === "in_progress" ? "pending" : status);
++  return h("ol", { class: "steps" }, steps.map((step) => h("li", { "data-status": shown(step.status) },
++    h("span", {}, step.text,
++      h("span", { class: "visually-hidden" }, ` (${t(`step.${shown(step.status)}`)})`)))));
+ }
+ 
+ function agentsBlock(session) {
+@@ -170,7 +170,67 @@ function contextBlock(session) {
+     h("p", { class: "muted" }, t("context.compactions", { n: compactions })));
+ }
+ 
+-function sessionBlock(session, index) {
++function aboutBlock(project) {
++  // 説明の文書がないプロジェクトは、最初の作業を手がかりとして出す。
++  const first = project.works.at(-1);
++  const text = project.about?.text ?? first?.title;
++  const source = project.about ? project.about.source : first && t("about.first_work");
++  const started = project.first_activity
++    && new Date(project.first_activity).toLocaleDateString(document.documentElement.lang);
++  const steps = project.works.flatMap((work) => work.steps);
++  const facts = [
++    started && t("fact.started", { date: started }),
++    steps.length && t("fact.steps", { done: steps.filter((s) => s.status === "completed").length, total: steps.length }),
++    project.edited_files && t("fact.files", { n: project.edited_files }),
++  ].filter(Boolean);
++  return h("section", { class: "block about" },
++    h("h5", {}, h("span", {}, t("about")), source && h("span", { class: "muted" }, source)),
++    h("p", { class: text ? "prose" : "muted" }, text || t("about.none")),
++    facts.length ? h("p", { class: "muted facts" }, facts.map((fact) => h("span", {}, fact))) : null);
++}
++
++function workItem(work) {
++  const key = `work:${work.id}`;
++  const open = view.opened.get(key) ?? work.state === "working";
++  const done = work.steps.filter((s) => s.status === "completed").length;
++  return h("li", { "data-state": work.state }, h("details", { open },
++    h("summary", {
++      "data-key": key,
++      onclick: (event) => {
++        event.preventDefault();
++        view.opened.set(key, !open);
++        draw();
++      },
++    },
++    h("span", { class: "work-title" }, work.title),
++    h("span", { class: "muted facts" }, h("span", {}, t(`work.${work.state}`)),
++      h("span", {}, t("fact.steps", { done, total: work.steps.length })), time(work.updated))),
++    open && h("div", { class: "work-body" },
++      stepList(work.steps, work.state === "working"),
++      work.recap && h("p", { class: "prose" }, h("strong", {}, t("work.recap")), work.recap))));
++}
++
++function worksBlock(project) {
++  const { works } = project;
++  const key = `works:${project.path}`;
++  const done = works.filter((work) => work.state === "done").length;
++  return block("works", t("works"), works.length ? t("works.count", { done, total: works.length }) : null,
++    works.length ? meter(t("works.meter"), done / works.length) : h("p", { class: "muted" }, t("works.none")),
++    h("ol", { class: "work-list" }, (view.expanded.has(key) ? works : works.slice(0, WORKS_SHOWN)).map(workItem)),
++    moreButton(key, works.length - WORKS_SHOWN));
++}
++
++function overviewBlocks(project) {
++  // 常駐中のサーバーを再起動するまでは、古い応答にこれらの項目がない。
++  if (!project.works) return [];
++  return [
++    aboutBlock(project),
++    project.summary && block("summary", t("summary"), null, h("p", { class: "prose" }, project.summary)),
++    worksBlock(project),
++  ].filter(Boolean);
++}
++
++function sessionBlock(session, index, projectSummary) {
+   const isActive = ACTIVE.includes(session.state) || session.subagents.active > 0;
+   const open = view.opened.get(session.id) ?? isActive;
+   const { done, total } = session.progress;
+@@ -194,8 +254,9 @@ function sessionBlock(session, index) {
+       session.needs_action && h("p", { class: "callout" }, t("needs", { text: session.needs_action })),
+       session.progress.action && h("p", { class: "action" },
+         h("span", { class: "muted" }, t("action")), h("span", { class: "code" }, session.progress.action)),
+-      h("div", { class: "columns" }, planBlock(session), agentsBlock(session), contextBlock(session)),
+-      session.summary && block("summary", t("summary"), null, h("p", {}, session.summary))));
++      h("div", { class: "columns" }, agentsBlock(session), contextBlock(session)),
++      // カード上部に出している要約は繰り返さない。
++      session.summary && session.summary !== projectSummary && block("summary", t("summary"), null, h("p", {}, session.summary))));
+ }
+ 
+ const statusOption = (key, text) => h("option", { value: key },
+@@ -218,11 +279,12 @@ function createCard(path) {
+     status: h("select", {
+       "data-key": `status:${path}`, onchange: () => changeStatus(path, card.status.value),
+     }, selectedButton(), statusOption("unset", ""), statusOptions()),
++    overview: h("div", { class: "overview" }),
+     sessions: h("div"),
+   };
+   card.root = h("article", { class: "project" },
+     h("header", {}, h("div", {}, card.name, pathLine(path), card.activity), card.status),
+-    card.sessions);
++    card.overview, card.sessions);
+   return card;
+ }
+ 
+@@ -254,8 +316,10 @@ function updateCard(card, project) {
+   card.activity.replaceChildren(time(project.last_activity));
+   card.status.setAttribute("aria-label", t("status.label", { name: project.name }));
+   showStatus(card.status, pending ?? project.status, pending ? pending === "unset" : project.status_automatic);
++  card.overview.replaceChildren(...overviewBlocks(project));
+   card.sessions.replaceChildren(
+-    ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit)).map(sessionBlock),
++    ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit))
++      .map((session, index) => sessionBlock(session, index, project.summary)),
+     ...[moreButton(key, sessions.length - limit)].filter(Boolean),
+     ...(sessions.length ? [] : [h("p", { class: "empty" }, project.sessions.length ? t("sessions.archived") : t("sessions.empty"))]),
+   );
+diff --git a/agent_dashboard/web/i18n.js b/agent_dashboard/web/i18n.js
+index a77218f..a36ea97 100644
+--- a/agent_dashboard/web/i18n.js
++++ b/agent_dashboard/web/i18n.js
+@@ -50,9 +50,21 @@ const MESSAGES = {
+     "needs": "必要な対応: {text}",
+     "action": "実行中の操作",
+     "action.none": "実行中の操作なし",
+-    "plan": "現在のプラン",
++    "about": "プロジェクトの説明",
++    "about.first_work": "最初の作業より",
++    "about.none": "説明はありません。フォルダーに README.md を置くと、ここに表示されます",
++    "fact.started": "開始 {date}",
++    "fact.steps": "手順 {done}/{total}",
++    "fact.files": "変更したファイル {n} 件",
++    "works": "プロジェクト全体のプラン",
++    "works.count": "完了 {done} / {total} 件",
++    "works.meter": "完了した作業の割合",
++    "works.none": "計画の記録はありません",
++    "work.done": "完了",
++    "work.working": "作業中",
++    "work.stopped": "途中で終了",
++    "work.recap": "結果: ",
+     "plan.short": "プラン {done}/{total}",
+-    "plan.meter": "プランの進捗",
+     "plan.none": "計画はありません",
+     "agents": "サブエージェント",
+     "agents.count": "作業中 {active} / 累計 {total}",
+@@ -132,9 +144,21 @@ const MESSAGES = {
+     "needs": "Needs: {text}",
+     "action": "Current action",
+     "action.none": "No current action",
+-    "plan": "Current plan",
++    "about": "About this project",
++    "about.first_work": "From the first task",
++    "about.none": "No description. Add a README.md to the folder to show one here",
++    "fact.started": "Started {date}",
++    "fact.steps": "Steps {done}/{total}",
++    "fact.files": "Files changed: {n}",
++    "works": "Project plan",
++    "works.count": "{done} of {total} done",
++    "works.meter": "Share of tasks done",
++    "works.none": "No plans recorded",
++    "work.done": "Done",
++    "work.working": "Working",
++    "work.stopped": "Ended early",
++    "work.recap": "Result: ",
+     "plan.short": "Plan {done}/{total}",
+-    "plan.meter": "Plan progress",
+     "plan.none": "No plan",
+     "agents": "Subagents",
+     "agents.count": "{active} working / {total} total",
+diff --git a/tests/test_model.py b/tests/test_model.py
+index 29c44bd..fef19e4 100644
+--- a/tests/test_model.py
++++ b/tests/test_model.py
+@@ -136,6 +136,82 @@ class DashboardTest(FakeHomeTest):
+         self.write_desktop("new", "/w/p", priorCliSessionIds=["old"])
+         self.assertEqual(self.status(), ("development", True))
+ 
++    def plan_rows(self, call_id, recap="", at=TIME):
++        def call(name, args, suffix):
++            block = {"type": "tool_use", "id": call_id + suffix, "name": name, "input": args}
++            return {"type": "assistant", "timestamp": at, "message": {"content": [block]}}
++
++        rows = [call("mcp__ccd_turn__update_plan", {**ITEMS, "intro": call_id}, "")]
++        return rows + ([call("mcp__ccd_turn__wrap_up", {"recap": recap}, "w")] if recap else [])
++
++    def works(self):
++        return [(w.title, state) for w, state in self.projects()["/w/p"].works]
++
++    def test_works_cover_all_sessions_newest_first(self):
++        self.write_transcript("a", "/w/p", self.plan_rows("古い", "結果A", "2026-01-01T00:00:00Z"))
++        self.write_transcript("b", "/w/p", self.plan_rows("新しい"))
++        self.assertEqual(self.works(), [("新しい", "stopped"), ("古い", "done")])
++        self.write_live("b", os.getpid(), cwd="/w/p")
++        self.assertEqual(self.works(), [("新しい", "working"), ("古い", "done")])
++        self.assertEqual(self.projects()["/w/p"].summary[0], "結果A")
++
++    def test_forked_session_does_not_double_works(self):
++        for session in "ab":
++            self.write_transcript(session, "/w/p", self.plan_rows("同じ", "結果"))
++        self.assertEqual(self.works(), [("同じ", "done")])
++
++    def test_works_before_session_switch_are_kept(self):
++        self.write_transcript("old", "/w/p", self.plan_rows("前", "結果"))
++        self.write_transcript("new", "/w/p", [])
++        self.write_desktop("new", "/w/p", priorCliSessionIds=["old"])
++        self.assertEqual(self.works(), [("前", "done")])
++
++    def test_summary_falls_back_to_app_summary(self):
++        self.write_transcript("s", "/w/p", [{"type": "assistant", "uuid": "u", "timestamp": TIME}])
++        summary = self.summary("completed")
++        summary["postTurnSummary"]["status_detail"] = "済んだ"
++        self.write_desktop("s", "/w/p", **summary)
++        (session,) = self.projects()["/w/p"].sessions
++        self.assertEqual((self.projects()["/w/p"].summary[0], session.summary), ("済んだ", "済んだ"))
++
++    def test_finished_work_stays_done_during_next_request(self):
++        def tool(call_id, name, args, at):
++            block = {"type": "tool_use", "id": call_id, "name": name, "input": args}
++            return {"type": "assistant", "timestamp": at, "message": {"content": [block]}}
++
++        request = {"type": "user", "message": {"content": "次の依頼"}}
++        first = [
++            tool("1", "TaskCreate", {"subject": "a"}, "2026-01-01T00:00:00Z"),
++            tool("2", "TaskUpdate", {"taskId": "1", "status": "completed"}, "2026-01-01T00:01:00Z"),
++        ]
++        self.write_live("s", os.getpid(), cwd="/w/p")
++        self.write_transcript("s", "/w/p", first)
++        self.assertEqual([state for _, state in self.works()], ["working"])
++        self.write_transcript("s", "/w/p", [*first, request])
++        self.assertEqual([state for _, state in self.works()], ["done"])
++
++    def test_detailed_recap_is_used_until_next_request(self):
++        summary = self.summary("completed")
++        summary["postTurnSummary"]["status_detail"] = "短い要約"
++        self.write_desktop("s", "/w/p", **summary)
++        rows = self.plan_rows("題", "詳しい結果")
++        for extra, expected in (
++            ([], "詳しい結果"),
++            ([{"type": "user", "timestamp": TIME, "message": {"content": "次"}}], "短い要約"),
++        ):
++            self.write_transcript("s", "/w/p", rows + extra)
++            project = self.projects()["/w/p"]
++            self.assertEqual(project.summary[0], expected)
++            self.assertEqual(project.sessions[0].latest_summary[0], expected)
++
++    def test_newer_app_summary_wins_over_older_recap(self):
++        self.write_transcript("old", "/w/p", self.plan_rows("前", "古い", "2026-01-01T00:00:00Z"))
++        self.write_transcript("new", "/w/p", [{"type": "assistant", "timestamp": TIME}])
++        summary = self.summary("completed")
++        summary["postTurnSummary"]["status_detail"] = "新しい"
++        self.write_desktop("new", "/w/p", **summary)
++        self.assertEqual(self.projects()["/w/p"].summary[0], "新しい")
++
+     def test_unknown_activity_is_not_judged(self):
+         self.write_desktop("s", "/w/p")
+         self.assertEqual(self.status(), ("unset", True))
+diff --git a/tests/test_sources.py b/tests/test_sources.py
+index 73009c3..0ac70fa 100644
+--- a/tests/test_sources.py
++++ b/tests/test_sources.py
+@@ -51,12 +51,91 @@ class PlanTest(TestCase):
+         self.plan.apply("TaskUpdate", {"taskId": "2", "status": "completed"})
+         self.assertEqual(self.statuses(), ["pending", "completed"])
+ 
++    def test_each_request_becomes_one_work(self):
++        self.plan.apply(UPDATE, {"items": [{"content": "a"}], "intro": "調べる"}, "1", 10)
++        self.plan.apply(UPDATE, {"items": [{"content": "b"}], "intro": "直す"}, "2", 20)
++        self.plan.apply(WRAP_UP, {"recap": "直した"}, "3", 30)
++        self.plan.apply(UPDATE, {"items": [{"content": "c"}], "intro": "次"}, "4", 40)
++        first, second = self.plan.works
++        self.assertEqual((first.id, first.title, first.recap), ("1", "直す", "直した"))
++        self.assertEqual((first.started, first.updated, first.is_done), (10, 30, True))
++        self.assertEqual((second.title, second.is_done), ("次", False))
++
++    def test_new_request_leaves_interrupted_work(self):
++        self.start_plan()
++        self.plan.note_request()
++        self.start_plan()  # 同じ一覧の送り直しは続きとみなす
++        self.assertEqual(len(self.plan.works), 1)
++        self.plan.note_request()
++        self.plan.apply("TodoWrite", {"todos": [{"content": "x", "status": "completed"}]})
++        self.assertEqual([w.is_done for w in self.plan.works], [False, True])
++
++    def summary_of_works(self):
++        return [([s.text for s in w.steps], w.is_done, w.recap) for w in self.plan.works]
++
++    def test_wrap_up_of_unplanned_request_does_not_finish_older_plan(self):
++        self.plan.apply(UPDATE, {"items": [{"content": "a"}]}, "1", 10)
++        self.plan.note_request()
++        self.plan.apply(WRAP_UP, {"recap": "別の結果"}, "2", 20)
++        self.assertEqual(self.summary_of_works(), [(["a"], False, "")])
++        self.assertEqual((self.plan.recap, self.plan.works[0].updated), ("別の結果", 10))
++
++    def test_plan_resumed_after_message_is_finished_by_wrap_up(self):
++        self.start_plan()
++        self.plan.note_request()
++        self.plan.apply(UPDATE, {"advance": True})
++        self.plan.apply(WRAP_UP, {"recap": "結果"})
++        ((_, is_done, recap),) = self.summary_of_works()
++        self.assertEqual((is_done, recap), (True, "結果"))
++
++    def test_empty_list_keeps_finished_work(self):
++        self.plan.apply("TodoWrite", {"todos": [{"content": "a", "status": "completed"}]})
++        for _ in range(2):
++            self.plan.apply("TodoWrite", {"todos": []})
++            self.assertEqual(self.summary_of_works(), [(["a"], True, "")])
++            self.plan.note_request()
++
++    def test_tasks_are_split_by_request(self):
++        self.plan.apply("TaskCreate", {"subject": "a"}, "1", 10)
++        self.plan.note_request()
++        self.plan.apply("TaskCreate", {"subject": "b"}, "2", 20)
++        self.plan.apply("TaskCreate", {"subject": "c"}, "3", 30)
++        self.plan.apply("TaskUpdate", {"taskId": "1", "status": "completed"}, "4", 40)
++        self.assertEqual(self.summary_of_works(), [(["a"], True, ""), (["b", "c"], False, "")])
++        self.assertEqual([w.updated for w in self.plan.works], [40, 30])
++
++    def test_task_after_wrap_up_starts_new_work(self):
++        self.plan.apply("TaskCreate", {"subject": "a"})
++        self.plan.apply(WRAP_UP, {"recap": "結果"})
++        self.plan.apply("TaskCreate", {"subject": "b"})
++        self.plan.apply("TaskUpdate", {"taskId": 2, "status": "in_progress"})
++        self.assertEqual(self.summary_of_works(), [(["a"], True, "結果"), (["b"], False, "")])
++        self.assertEqual(self.plan.current, "b")
++
+     def test_malformed_arguments_are_ignored(self):
+         self.start_plan()
+         self.plan.apply(UPDATE, {"items": "bad", "done": None, "start": {}})
+         self.assertEqual(len(self.plan.steps), 3)
+ 
+ 
++class RequestTest(TestCase):
++    def test_only_messages_written_by_user_are_requests(self):
++        def row(content, **extra):
++            return {"type": "user", "message": {"content": content}, **extra}
++
++        self.assertTrue(sources.is_request(row("直して")))
++        self.assertTrue(sources.is_request(row([{"type": "text"}], origin={"kind": "human"})))
++        for other in (
++            row([{"type": "tool_result"}]),
++            row("x", isMeta=True),
++            row("x", isCompactSummary=True),
++            row("x", origin={"kind": "task-notification"}),
++            {"type": "user"},
++        ):
++            with self.subTest(other):
++                self.assertFalse(sources.is_request(other))
++
++
+ class TranscriptTest(FakeHomeTest):
+     def test_context_title_and_compaction(self):
+         path = self.write_transcript(
+diff --git a/tests/test_web.py b/tests/test_web.py
+index fb626a4..c4ad834 100644
+--- a/tests/test_web.py
++++ b/tests/test_web.py
+@@ -85,6 +85,14 @@ class ServerTest(FakeHomeTest):
+         self.assertEqual(progress["action"], "Bash: テストを実行")
+         self.assertNotIn("秘密の引数", body)
+ 
++    def test_project_overview(self):
++        project = json.loads(self.request("GET", "/api/dashboard")[1])["projects"][0]
++        self.assertIsNone(project["about"])
++        self.assertIsNone(project["summary"])
++        self.assertEqual(project["edited_files"], 0)
++        (work,) = project["works"]
++        self.assertEqual((work["title"], work["state"], len(work["steps"])), ("手順1", "stopped", 2))
++
+     def test_title_is_folder_name_even_when_duplicated(self):
+         self.write_transcript("t", "/x/alpha", [assistant(5)])
+         projects = json.loads(self.request("GET", "/api/dashboard")[1])["projects"]
+@@ -191,6 +199,7 @@ class TranslationTest(TestCase):
+         used = set(re.findall(r'\bt\("([^"]+)"', script))
+         used |= set(re.findall(r'data-i18n(?:-\w+)?="([^"]+)"', page))
+         used |= {f"status.{key}" for key in [*STATUSES, "unset"]}
++        used |= {f"work.{key}" for key in ("done", "working", "stopped")}
+         used |= {f"state.{key}" for key in [*STATE_LABELS, "interrupted"]}
+         used |= {f"notice.{key}" for key in NOTICE_TEXTS}
+         used |= {f"error.{key}" for key in re.findall(r'HTTPStatus\.\w+,\s*"(\w+)"', server)}
+diff --git a/agent_dashboard/about.py b/agent_dashboard/about.py
+new file mode 100644
+index 0000000..c8054a9
+--- /dev/null
++++ b/agent_dashboard/about.py
+@@ -0,0 +1,136 @@
++"""プロジェクトのフォルダーにある文書から、説明文を作る(読み取り専用)。"""
++
++from __future__ import annotations
++
++import json
++import re
++import tomllib
++from dataclasses import dataclass
++from pathlib import Path
++
++from .sources import Notice, as_dict, as_text, unreadable
++
++# 日本語版があれば優先する。
++README_NAMES = ("README.ja.md", "README.md", "README.txt", "README")
++MAX_FILE_BYTES = 64 * 1024
++# 正規表現の処理時間は行の長さの 2 乗で増えるため、説明に足りる長さで切る。
++MAX_LINE_CHARS = 1000
++MAX_CHARS = 400
++# 手順や注意の節は、何のプロジェクトかの説明にならない。
++DESCRIPTIVE_HEADING = re.compile(
++    r"概要|目的|背景|機能|特徴|できること|構成|about|overview|introduction|feature|goal|purpose"
++    r"|architecture",
++    re.IGNORECASE,
++)
++SKIPPED_LINE = re.compile(r"\||<|!\[|\[!|[-*_]{3,}\s*$|.*\]\(README[^)]*\)")
++LIST_ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+")
++
++
++@dataclass(frozen=True)
++class About:
++    text: str
++    source: str  # 元にしたファイルの名前
++
++
++def plain(text: str) -> str:
++    """文中の Markdown の記号を外す。"""
++    text = re.sub(r"!?\[([^\[\]]*)\]\([^()]*\)", r"\1", text)
++    return re.sub(r"\*\*|__|`", "", text).strip()
++
++
++def join_lines(first: str, second: str) -> str:
++    """文の途中の改行をつなぐ。日本語の間には空白を入れない。"""
++    needs_space = first[-1:].isascii() and second[:1].isascii()
++    return f"{first} {second}" if first and needs_space else first + second
++
++
++def sections(markdown: str) -> list[tuple[str, list[str]]]:
++    """(見出し, 段落の一覧)。表、コード、画像は除く。"""
++    found: list[tuple[str, list[str]]] = [("", [])]
++    in_code = continues = False
++    for raw in markdown.splitlines():
++        line = raw[:MAX_LINE_CHARS].strip().lstrip(">").strip()
++        if line.startswith(("```", "~~~")):
++            in_code, continues = not in_code, False
++        elif in_code:
++            continue
++        elif heading := re.match(r"(#{1,6})\s+(.+)", line):
++            # 先頭の題名は見出しとして扱わず、続く文を導入とみなす。
++            title = "" if len(heading[1]) == 1 else plain(heading[2])
++            found.append((title, []))
++            continues = False
++        elif not line or SKIPPED_LINE.match(line):
++            continues = False
++        else:
++            paragraphs = found[-1][1]
++            item = LIST_ITEM.match(line)
++            text = plain(line[item.end() :] if item else line)
++            if item:
++                paragraphs.append(f"・{text}")
++            elif continues:
++                paragraphs[-1] = join_lines(paragraphs[-1], text)
++            else:
++                paragraphs.append(text)
++            continues = True
++    return [(title, paragraphs) for title, paragraphs in found if paragraphs]
++
++
++def shorten(text: str) -> str:
++    """長い文は、できるだけ文の終わりで切る。"""
++    if len(text) <= MAX_CHARS:
++        return text
++    head = text[:MAX_CHARS]
++    end = max(head.rfind(mark) + len(mark.rstrip()) for mark in ("。", ". ", "\n"))
++    return (head[:end] if end > MAX_CHARS // 2 else head).rstrip() + "…"
++
++
++def summarize_readme(markdown: str) -> str:
++    """導入の文と、概要や機能を説明する節。"""
++    parts = [
++        "\n".join([f"【{title}】", *paragraphs] if title else paragraphs)
++        for title, paragraphs in sections(markdown)
++        if not title or DESCRIPTIVE_HEADING.search(title)
++    ]
++    return shorten("\n".join(parts))
++
++
++def package_description(text: str) -> str:
++    return as_text(as_dict(json.loads(text)).get("description"))
++
++
++def pyproject_description(text: str) -> str:
++    return as_text(as_dict(tomllib.loads(text).get("project")).get("description"))
++
++
++def read_head(folder: Path, name: str) -> str:
++    """ファイルの先頭を読む。フォルダーの外を指すものと、通常のファイル以外は空とみなす。
++
++    取得したリポジトリの README が、利用者の別のファイルへのリンクになっていることがある。
++    パイプは開くと戻らないため、開く前に種類を確かめる。
++    """
++    path = (folder / name).resolve(strict=True)
++    if not path.is_relative_to(folder.resolve()) or not path.is_file():
++        return ""
++    with path.open("rb") as stream:
++        return stream.read(MAX_FILE_BYTES).decode("utf-8", "replace")
++
++
++def read_about(folder: Path, warnings: list[Notice]) -> About | None:
++    readers = [(name, summarize_readme) for name in README_NAMES]
++    readers += [
++        ("package.json", package_description),
++        ("pyproject.toml", pyproject_description),
++    ]
++    for name, read in readers:
++        try:
++            content = read_head(folder, name)
++            text = read(content).strip() if content.strip() else ""
++        except (FileNotFoundError, NotADirectoryError):
++            continue
++        except (OSError, ValueError, RuntimeError) as error:
++            # RuntimeError は、深すぎる入れ子の解析 (RecursionError) と循環するリンク。
++            warnings.append(unreadable(folder / name, error))
++            continue
++        if text:
++            return About(text, name)
++    return None
+diff --git a/tests/test_about.py b/tests/test_about.py
+new file mode 100644
+index 0000000..6fedc41
+--- /dev/null
++++ b/tests/test_about.py
+@@ -0,0 +1,117 @@
++import os
++import time
++from pathlib import Path
++from unittest import TestCase
++
++from agent_dashboard.about import MAX_CHARS, read_about, summarize_readme
++from tests.helpers import FakeHomeTest
++
++README = """# 題名
++
++[English](README.md) | **日本語**
++
++> 画像を**比べる**[ツール](https://example.com)です。
++結果は `out/` に出ます。
++
++![図](a.png)
++
++| 表 | 値 |
++|---|---|
++
++```bash
++npm start
++```
++
++## 使い方
++
++起動の手順です。
++
++## 機能
++
++- 重ね表示
++- 保存
++"""
++
++
++class SummarizeTest(TestCase):
++    def test_keeps_introduction_and_features_without_markup(self):
++        self.assertEqual(
++            summarize_readme(README),
++            "画像を比べるツールです。結果は out/ に出ます。\n【機能】\n・重ね表示\n・保存",
++        )
++
++    def test_english_lines_are_joined_with_space(self):
++        self.assertEqual(summarize_readme("# T\nOne\ntwo."), "One two.")
++
++    def test_long_text_ends_at_sentence(self):
++        text = summarize_readme("あ" * 300 + "。" + "い" * 300)
++        self.assertEqual(text, "あ" * 300 + "。…")
++        self.assertLessEqual(len(summarize_readme("あ" * 900)), MAX_CHARS + 1)
++
++    def test_hostile_text_is_processed_quickly(self):
++        for text in ("[" * 65536, "[](" * 21845, "](README" * 8192, ("[" * 999 + "\n") * 65):
++            with self.subTest(text[:8]):
++                started = time.perf_counter()
++                summarize_readme(text)
++                self.assertLess(time.perf_counter() - started, 1)
++
++    def test_readme_without_description(self):
++        self.assertEqual(summarize_readme("# T\n## Usage\nrun it"), "")
++
++
++class ReadAboutTest(FakeHomeTest):
++    def read(self, **files):
++        folder = self.root / "project"
++        folder.mkdir(exist_ok=True)
++        for old in folder.iterdir():
++            old.unlink()
++        for name, text in files.items():
++            (folder / name.replace("__", ".")).write_text(text)
++        self.warnings = []
++        about = read_about(folder, self.warnings)
++        return about and (about.source, about.text)
++
++    def test_source_priority(self):
++        package = '{"description": "包"}'
++        self.assertEqual(
++            self.read(README__ja__md="和", README__md="en"), ("README.ja.md", "和")
++        )
++        self.assertEqual(
++            self.read(README__md="# T", package__json=package), ("package.json", "包")
++        )
++        self.assertEqual(
++            self.read(pyproject__toml='[project]\ndescription = "py"'), ("pyproject.toml", "py")
++        )
++
++    def test_missing_or_empty_files_are_not_warnings(self):
++        self.assertIsNone(self.read(package__json=""))
++        self.assertEqual(self.warnings, [])
++        self.assertIsNone(read_about(Path("/nonexistent/x"), self.warnings))
++        self.assertEqual(self.warnings, [])
++
++    def test_broken_file_is_reported(self):
++        self.assertIsNone(self.read(package__json="{broken"))
++        self.assertEqual([w.code for w in self.warnings], ["unreadable"])
++
++    def test_deeply_nested_file_is_reported(self):
++        self.assertIsNone(self.read(package__json="[" * 60000))
++        self.assertEqual([w.code for w in self.warnings], ["unreadable"])
++
++    def test_link_out_of_project_is_not_followed(self):
++        self.read(package__json='{"description": "包"}', docs__md="中の文書")
++        folder = self.root / "project"
++        (self.root / "private.txt").write_text("外の内容")
++        (folder / "README.md").symlink_to(self.root / "private.txt")
++        self.assertEqual(read_about(folder, self.warnings).text, "包")
++        (folder / "README.ja.md").symlink_to("docs.md")
++        self.assertEqual(read_about(folder, self.warnings).text, "中の文書")
++
++    def test_project_folder_itself_may_be_link(self):
++        self.read(README__md="説明")
++        (self.root / "alias").symlink_to(self.root / "project")
++        self.assertEqual(read_about(self.root / "alias", self.warnings).text, "説明")
++
++    def test_pipe_is_not_opened(self):
++        self.read()
++        os.mkfifo(self.root / "project" / "README.md")
++        self.assertIsNone(read_about(self.root / "project", self.warnings))

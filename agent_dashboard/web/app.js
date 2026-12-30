@@ -4,6 +4,7 @@ const REFRESH_MS = 3000;
 const REFRESH_FEEDBACK_MS = 500;
 const AGENTS_SHOWN = 3;
 const SESSIONS_SHOWN = 3;
+const WORKS_SHOWN = 5;
 const HIGH_CONTEXT = 0.8;
 const ICONS = {
   needs_input: "!", working: "▶", review: "◆", idle: "○",
@@ -133,13 +134,12 @@ function block(name, title, value, ...children) {
     h("h5", {}, h("span", {}, title), value && h("span", { class: "value" }, value)), ...children);
 }
 
-function planBlock(session) {
-  const { steps, done, total } = session.progress;
-  return block("plan", t("plan"), total ? `${done} / ${total}` : null,
-    total ? meter(t("plan.meter"), done / total) : h("p", { class: "muted" }, t("plan.none")),
-    h("ol", { class: "steps" }, steps.map((step) => h("li", { "data-status": step.status },
-      h("span", {}, step.text,
-        h("span", { class: "visually-hidden" }, ` (${t(`step.${step.status}`)})`))))));
+// 終わった作業に残る「進行中」は、もう動いていないので未着手と同じ印にする。
+function stepList(steps, isLive) {
+  const shown = (status) => (!isLive && status === "in_progress" ? "pending" : status);
+  return h("ol", { class: "steps" }, steps.map((step) => h("li", { "data-status": shown(step.status) },
+    h("span", {}, step.text,
+      h("span", { class: "visually-hidden" }, ` (${t(`step.${shown(step.status)}`)})`)))));
 }
 
 function agentsBlock(session) {
@@ -170,7 +170,67 @@ function contextBlock(session) {
     h("p", { class: "muted" }, t("context.compactions", { n: compactions })));
 }
 
-function sessionBlock(session, index) {
+function aboutBlock(project) {
+  // 説明の文書がないプロジェクトは、最初の作業を手がかりとして出す。
+  const first = project.works.at(-1);
+  const text = project.about?.text ?? first?.title;
+  const source = project.about ? project.about.source : first && t("about.first_work");
+  const started = project.first_activity
+    && new Date(project.first_activity).toLocaleDateString(document.documentElement.lang);
+  const steps = project.works.flatMap((work) => work.steps);
+  const facts = [
+    started && t("fact.started", { date: started }),
+    steps.length && t("fact.steps", { done: steps.filter((s) => s.status === "completed").length, total: steps.length }),
+    project.edited_files && t("fact.files", { n: project.edited_files }),
+  ].filter(Boolean);
+  return h("section", { class: "block about" },
+    h("h5", {}, h("span", {}, t("about")), source && h("span", { class: "muted" }, source)),
+    h("p", { class: text ? "prose" : "muted" }, text || t("about.none")),
+    facts.length ? h("p", { class: "muted facts" }, facts.map((fact) => h("span", {}, fact))) : null);
+}
+
+function workItem(work) {
+  const key = `work:${work.id}`;
+  const open = view.opened.get(key) ?? work.state === "working";
+  const done = work.steps.filter((s) => s.status === "completed").length;
+  return h("li", { "data-state": work.state }, h("details", { open },
+    h("summary", {
+      "data-key": key,
+      onclick: (event) => {
+        event.preventDefault();
+        view.opened.set(key, !open);
+        draw();
+      },
+    },
+    h("span", { class: "work-title" }, work.title),
+    h("span", { class: "muted facts" }, h("span", {}, t(`work.${work.state}`)),
+      h("span", {}, t("fact.steps", { done, total: work.steps.length })), time(work.updated))),
+    open && h("div", { class: "work-body" },
+      stepList(work.steps, work.state === "working"),
+      work.recap && h("p", { class: "prose" }, h("strong", {}, t("work.recap")), work.recap))));
+}
+
+function worksBlock(project) {
+  const { works } = project;
+  const key = `works:${project.path}`;
+  const done = works.filter((work) => work.state === "done").length;
+  return block("works", t("works"), works.length ? t("works.count", { done, total: works.length }) : null,
+    works.length ? meter(t("works.meter"), done / works.length) : h("p", { class: "muted" }, t("works.none")),
+    h("ol", { class: "work-list" }, (view.expanded.has(key) ? works : works.slice(0, WORKS_SHOWN)).map(workItem)),
+    moreButton(key, works.length - WORKS_SHOWN));
+}
+
+function overviewBlocks(project) {
+  // 常駐中のサーバーを再起動するまでは、古い応答にこれらの項目がない。
+  if (!project.works) return [];
+  return [
+    aboutBlock(project),
+    project.summary && block("summary", t("summary"), null, h("p", { class: "prose" }, project.summary)),
+    worksBlock(project),
+  ].filter(Boolean);
+}
+
+function sessionBlock(session, index, projectSummary) {
   const isActive = ACTIVE.includes(session.state) || session.subagents.active > 0;
   const open = view.opened.get(session.id) ?? isActive;
   const { done, total } = session.progress;
@@ -194,8 +254,9 @@ function sessionBlock(session, index) {
       session.needs_action && h("p", { class: "callout" }, t("needs", { text: session.needs_action })),
       session.progress.action && h("p", { class: "action" },
         h("span", { class: "muted" }, t("action")), h("span", { class: "code" }, session.progress.action)),
-      h("div", { class: "columns" }, planBlock(session), agentsBlock(session), contextBlock(session)),
-      session.summary && block("summary", t("summary"), null, h("p", {}, session.summary))));
+      h("div", { class: "columns" }, agentsBlock(session), contextBlock(session)),
+      // カード上部に出している要約は繰り返さない。
+      session.summary && session.summary !== projectSummary && block("summary", t("summary"), null, h("p", {}, session.summary))));
 }
 
 const statusOption = (key, text) => h("option", { value: key },
@@ -218,11 +279,12 @@ function createCard(path) {
     status: h("select", {
       "data-key": `status:${path}`, onchange: () => changeStatus(path, card.status.value),
     }, selectedButton(), statusOption("unset", ""), statusOptions()),
+    overview: h("div", { class: "overview" }),
     sessions: h("div"),
   };
   card.root = h("article", { class: "project" },
     h("header", {}, h("div", {}, card.name, pathLine(path), card.activity), card.status),
-    card.sessions);
+    card.overview, card.sessions);
   return card;
 }
 
@@ -254,8 +316,10 @@ function updateCard(card, project) {
   card.activity.replaceChildren(time(project.last_activity));
   card.status.setAttribute("aria-label", t("status.label", { name: project.name }));
   showStatus(card.status, pending ?? project.status, pending ? pending === "unset" : project.status_automatic);
+  card.overview.replaceChildren(...overviewBlocks(project));
   card.sessions.replaceChildren(
-    ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit)).map(sessionBlock),
+    ...(view.expanded.has(key) ? sessions : sessions.slice(0, limit))
+      .map((session, index) => sessionBlock(session, index, project.summary)),
     ...[moreButton(key, sessions.length - limit)].filter(Boolean),
     ...(sessions.length ? [] : [h("p", { class: "empty" }, project.sessions.length ? t("sessions.archived") : t("sessions.empty"))]),
   );

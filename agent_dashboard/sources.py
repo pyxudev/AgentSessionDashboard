@@ -112,24 +112,58 @@ class PlanStep:
     status: str = "pending"
 
 
+@dataclass
+class Work:
+    """1 つの依頼に対して立てた計画と、その結果。"""
+
+    id: str
+    title: str
+    started: float
+    updated: float
+    steps: list[PlanStep] = field(default_factory=list)
+    recap: str = ""
+    closed: bool = False
+
+    @property
+    def is_done(self) -> bool:
+        return all(step.status == "completed" for step in self.steps)
+
+
 class Plan:
-    """作業計画ツールの呼び出しを順に適用し、最新の計画を復元する。"""
+    """作業計画ツールの呼び出しを順に適用し、依頼ごとの計画を復元する。"""
 
     def __init__(self) -> None:
-        self.steps: list[PlanStep] = []
-        self._built_from_tasks = False
+        self.works: list[Work] = []
+        self.recap = ""
+        self.recap_at = 0.0
+        self.is_recap_latest = False  # 結果の後に、次の依頼が来ていない
+        # taskId は依頼をまたぐ通し番号なので、作業ごとの手順とは別に対応を持つ。
+        self._tasks: list[tuple[Work, PlanStep]] = []
+        self._has_new_request = False
 
-    def apply(self, tool: str, args: dict) -> None:
+    def note_request(self) -> None:
+        """利用者の新しい依頼。次に立てる計画は、前の計画の修正ではない。"""
+        self._has_new_request = True
+        self.is_recap_latest = False
+        if self.works and self.works[-1].is_done:
+            self.works[-1].closed = True
+
+    def apply(self, tool: str, args: dict, call_id: str = "", timestamp: float = 0) -> None:
         if tool.endswith("ccd_turn__update_plan"):
-            self._update_plan(args)
+            self._update_plan(args, call_id, timestamp)
         elif tool.endswith("ccd_turn__wrap_up"):
-            self._mark_all_completed()
+            self._wrap_up(args, timestamp)
         elif tool == "TodoWrite":
-            self._replace(as_list(args.get("todos")))
+            self._replace(as_list(args.get("todos")), "", call_id, timestamp)
         elif tool == "TaskCreate":
-            self._create_task(args)
+            self._create_task(args, call_id, timestamp)
         elif tool == "TaskUpdate":
-            self._update_task(args)
+            self._update_task(args, timestamp)
+
+    @property
+    def steps(self) -> list[PlanStep]:
+        """最新の計画の手順。"""
+        return self.works[-1].steps if self.works else []
 
     @property
     def done(self) -> int:
@@ -143,27 +177,49 @@ class Plan:
                     return step.text
         return ""
 
-    def _replace(self, items: list) -> None:
-        self._built_from_tasks = False
-        self.steps = [
+    def _touch(self, work: Work, timestamp: float) -> None:
+        """計画が進んだ。依頼の後でも、最新の計画が進んだなら、その続きをしている。"""
+        if not work.closed:
+            work.updated = timestamp
+        if self.works and work is self.works[-1]:
+            self._has_new_request = False
+
+    def _replace(self, items: list, title: str, call_id: str, timestamp: float) -> None:
+        if not items:
+            return  # 一覧の片付け。済んだ作業の記録は残す。
+        steps = [
             PlanStep(as_text(i.get("content")), as_text(i.get("status")) or "pending")
             for i in map(as_dict, items)
         ]
+        latest = self.works[-1] if self.works else None
+        is_same_list = [s.text for s in self.steps] == [s.text for s in steps]
+        if latest and not latest.closed and (is_same_list or not self._has_new_request):
+            latest.steps = steps
+            latest.title = title or latest.title
+        else:
+            latest = Work(call_id, title, timestamp, timestamp, steps)
+            self.works.append(latest)
+        self._touch(latest, timestamp)
 
-    def _mark_all_completed(self) -> None:
-        for step in self.steps:
-            step.status = "completed"
+    def _wrap_up(self, args: dict, timestamp: float) -> None:
+        recap = as_text(args.get("recap"))
+        if recap:
+            self.recap, self.recap_at = recap, timestamp
+            self.is_recap_latest = True
+        # 新しい依頼の後に計画が進んでいなければ、前の計画の結果ではない。
+        if self.works and not self.works[-1].closed and not self._has_new_request:
+            latest = self.works[-1]
+            latest.recap, latest.updated, latest.closed = recap, timestamp, True
+            for step in latest.steps:
+                step.status = "completed"
 
     def _step(self, number: Any) -> PlanStep | None:
-        try:
-            index = int(number) - 1
-        except (TypeError, ValueError):
-            return None
+        index = parse_index(number)
         return self.steps[index] if 0 <= index < len(self.steps) else None
 
-    def _update_plan(self, args: dict) -> None:
-        if as_list(args.get("items")):
-            self._replace(args["items"])
+    def _update_plan(self, args: dict, call_id: str, timestamp: float) -> None:
+        self._replace(as_list(args.get("items")), as_text(args.get("intro")), call_id, timestamp)
+        before = [step.status for step in self.steps]
         for number in as_list(args.get("done")):
             if step := self._step(number):
                 step.status = "completed"
@@ -171,6 +227,8 @@ class Plan:
             self._advance()
         if step := self._step(args.get("start")):
             step.status = "in_progress"
+        if before != [step.status for step in self.steps]:
+            self._touch(self.works[-1], timestamp)
 
     def _advance(self) -> None:
         for step in self.steps:
@@ -182,18 +240,48 @@ class Plan:
                 step.status = "in_progress"
                 break
 
-    def _create_task(self, args: dict) -> None:
-        # Task 系は一括の置き換えがないため、全件完了後の作成を新しい計画とみなすと
-        # taskId の連番がずれる。番号を保つために常に末尾へ追加する。
-        if not self._built_from_tasks:
-            self.steps = []
-            self._built_from_tasks = True
-        self.steps.append(PlanStep(as_text(args.get("subject"))))
+    def _create_task(self, args: dict, call_id: str, timestamp: float) -> None:
+        latest = self.works[-1] if self.works else None
+        continues = latest and self._tasks and self._tasks[-1][0] is latest
+        if not continues or latest.closed or self._has_new_request:
+            latest = Work(call_id, "", timestamp, timestamp)
+            self.works.append(latest)
+        step = PlanStep(as_text(args.get("subject")))
+        latest.steps.append(step)
+        self._tasks.append((latest, step))
+        self._touch(latest, timestamp)
 
-    def _update_task(self, args: dict) -> None:
-        step = self._step(args.get("taskId")) if self._built_from_tasks else None
-        if step and as_text(args.get("status")):
-            step.status = args["status"]
+    def _update_task(self, args: dict, timestamp: float) -> None:
+        index = parse_index(args.get("taskId"))
+        status = as_text(args.get("status"))
+        if status and 0 <= index < len(self._tasks):
+            work, step = self._tasks[index]
+            step.status = status
+            if status == "deleted":
+                work.steps = [s for s in work.steps if s is not step]
+                if not work.steps:
+                    self.works = [w for w in self.works if w is not work]
+            self._touch(work, timestamp)
+
+
+def parse_index(number: Any) -> int:
+    """1 から始まる番号を添字にする。番号でなければ -1。"""
+    try:
+        return int(number) - 1
+    except (TypeError, ValueError):
+        return -1
+
+
+def is_request(row: dict) -> bool:
+    """利用者が書いた依頼か。ツールの結果や自動の通知も同じ type で記録される。"""
+    if row.get("isMeta") is True or row.get("isCompactSummary") is True:
+        return False
+    if as_text(as_dict(row.get("origin")).get("kind")) not in ("", "human"):
+        return False
+    content = as_dict(row.get("message")).get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    return any(as_dict(b).get("type") == "text" for b in as_list(content))
 
 
 class Transcript:
@@ -215,7 +303,9 @@ class Transcript:
         self.compactions = 0
         self.last_action = ""
         self.last_activity = 0.0
+        self.first_activity = 0.0
         self.last_edit = 0.0
+        self.edited_files: set[str] = set()
         self.last_cwd = ""
         self._launch_cwd = ""
         self.bad_lines = 0
@@ -251,6 +341,8 @@ class Transcript:
             self._note_assistant(
                 as_dict(row.get("message")), parse_timestamp(row.get("timestamp"))
             )
+        elif kind == "user" and is_request(row):
+            self.plan.note_request()
         elif kind == "custom-title":
             self.title = as_text(row.get("customTitle")) or self.title
         elif kind == "relocated":
@@ -267,6 +359,7 @@ class Transcript:
         if row.get("type") in ("user", "assistant"):
             timestamp = parse_timestamp(row.get("timestamp"))
             self.last_activity = max(self.last_activity, timestamp)
+            self.first_activity = self.first_activity or timestamp
 
     def _note_cwd(self, cwd: str) -> None:
         if not cwd:
@@ -287,13 +380,14 @@ class Transcript:
             if block.get("type") == "tool_use":
                 self.last_action = describe_action(block)
                 name, args = as_text(block.get("name")), as_dict(block.get("input"))
-                self.plan.apply(name, args)
-                if name in EDIT_TOOLS and self._is_project_file(args):
+                self.plan.apply(name, args, as_text(block.get("id")), timestamp)
+                path = as_text(args.get("file_path")) or as_text(args.get("notebook_path"))
+                if name in EDIT_TOOLS and self._is_project_file(path):
                     self.last_edit = max(self.last_edit, timestamp)
+                    self.edited_files.add(path)
 
-    def _is_project_file(self, args: dict) -> bool:
+    def _is_project_file(self, path: str) -> bool:
         """メモや一時ファイルなど、プロジェクトの外への書き込みを除く。"""
-        path = as_text(args.get("file_path")) or as_text(args.get("notebook_path"))
         return bool(self.cwd) and Path(path).is_relative_to(self.cwd)
 
 

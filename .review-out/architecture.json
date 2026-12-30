@@ -1,0 +1,83 @@
+{
+  "reviewer": "architecture",
+  "status": "findings",
+  "summary": "マージを止める設計上の問題はなし。64 KiB を超える package.json / pyproject.toml を途中で切って解析するため、正常なファイルに警告が出続ける問題を medium とした。ほかは low 4 件(保管済みの除外による集計の差、応答サイズの増加、説明の毎回の読み直し、警告の重複)。依存方向は model → about → sources の一方向で循環はなく、応答の組み立てもロック内で完結している。既存テスト 96 件は成功。性能の数値は合成データでの実測で、実際のセッション記録では測っていない。",
+  "findings": [
+    {
+      "id": "ARC-001",
+      "severity": "medium",
+      "category": "error-handling",
+      "file": "agent_dashboard/about.py",
+      "line": 115,
+      "title": "64 KiB を超える package.json / pyproject.toml が途中で切られ、正常でも「読めない」警告になる",
+      "description": "read_head は全種類のファイルを先頭 MAX_FILE_BYTES (64 KiB) で切る。README は途中まででも要約できるが、JSON と TOML は末尾が欠けると構文エラーになる。発生条件は、説明に使える README がなく、package.json か pyproject.toml が 64 KiB を超えること。",
+      "evidence": "read_head は `stream.read(MAX_FILE_BYTES)` の結果を返し、package_description は json.loads、pyproject_description は tomllib.loads に渡す。約 108 KB の正しい package.json で read_about を実行すると None と JSONDecodeError の警告になった。64 KiB を超える正しい pyproject.toml では、切れる位置を変えた 60 通りのうち 58 通りで失敗した。",
+      "impact": "description があるのに説明が表示されない。さらに Web 画面では 3 秒ごとの更新のたびに同じ警告が作られるため、壊れていないファイルについての警告が消えずに残り、本当の読み取り異常に気付きにくくなる。",
+      "recommendation": "切り詰めは README だけに適用する。JSON と TOML は別の大きめの上限で全体を読み、上限を超えたら解析せずに次の候補へ進む。64 KiB を超える正常なファイルのテストを加える。",
+      "confidence": 0.95,
+      "blocking": false,
+      "pre_existing": false
+    },
+    {
+      "id": "ARC-002",
+      "severity": "low",
+      "category": "separation-of-concerns",
+      "file": "agent_dashboard/model.py",
+      "line": 143,
+      "end_line": 160,
+      "title": "プロジェクト全体の集計が、表示用に絞り込んだ sessions から計算される",
+      "description": "Project.works、edited_files、first_activity、summary は self.sessions から毎回計算する。一方 cli.filter_projects は、保管済みを除いた sessions に差し替えた Project を作る。そのため、表示の絞り込みがプロジェクト全体の集計値まで変える。README は「全セッションの作業計画」と説明している。",
+      "evidence": "cli.py:119 の `replace(project, sessions=kept)` の後に project_json が呼ばれる。通常 1 件(計画 2 件)と保管済み 1 件(計画 3 件)の合成データでは、`list --json` 相当で works 2 件・edited_files 1、`--all` 相当で works 5 件・edited_files 2 になった。web.snapshot と run_show は filter_projects を通らないため、常に全件になる。",
+      "impact": "同じプロジェクトの同じ JSON 項目が、`asd list --json` と `asd show --json` や Web 画面とで食い違う。JSON を使うスクリプトが完了数や変更ファイル数を誤る。今後、集計項目を足すたびに同じ差が生じる。",
+      "recommendation": "全体の集計は絞り込みの前に確定させて Project に持たせるか、絞り込んだ一覧を sessions とは別の項目にする。現在の動作が意図どおりなら、`list --json` の集計は保管済みを含まないと README に書く。",
+      "confidence": 0.85,
+      "blocking": false,
+      "pre_existing": false
+    },
+    {
+      "id": "ARC-003",
+      "severity": "low",
+      "category": "performance",
+      "file": "agent_dashboard/render.py",
+      "line": 338,
+      "title": "全作業の手順と結果を 3 秒ごとに全件送るため、応答が履歴に比例して増え続ける",
+      "description": "project_json は過去の全作業について、手順と結果の全文を返す。画面が最初に出すのは 5 件で、手順と結果は開いた作業でしか使わない。以前の応答に含まれた計画は、セッションごとに最新の 1 つだけだった。",
+      "evidence": "`\"works\": [work_json(work, state) for work, state in project.works]` に件数の上限がない。app.js は REFRESH_MS = 3000 で取得し、毎回 JSON.stringify で全体を比較する。1 プロジェクト 30 セッション、各 10 計画、各 8 手順、結果 200 字という仮定の合成データでは、応答 577 KB のうち works が 534 KB で、先頭 5 件だけなら 8 KB だった。実際の件数は未確認。",
+      "impact": "長く使うほど、サーバーのロック内での組み立てと、ブラウザーでの解析・比較の負荷が増える。通信は同じ PC の中だけなので、当面の実害は小さい。",
+      "recommendation": "一覧の応答では、画面の集計に要る件数と各作業の見出しだけを返し、手順と結果は開いたときに取得する。先に実データで応答サイズを測り、問題になる大きさでなければ見送ってよい。",
+      "confidence": 0.8,
+      "blocking": false,
+      "pre_existing": false
+    },
+    {
+      "id": "ARC-004",
+      "severity": "low",
+      "category": "performance",
+      "file": "agent_dashboard/model.py",
+      "line": 323,
+      "title": "説明の文書を、使わない操作も含めて毎回すべて読み直す",
+      "description": "Dashboard.projects() は呼ばれるたびに、全プロジェクトの README などを読んで解析する。会話記録は追記分だけを読む設計だが、説明には再利用の仕組みがない。説明を表示しない list(文字表示)、watch、status と、パスの確認だけが目的の web の change_status でも読む。",
+      "evidence": "ループ内で `about = read_about(Path(path), self.warnings)` を無条件に呼ぶ。web.py の snapshot と change_status は、どちらも self.lock を持ったまま projects() を呼ぶ。合成データの実測は 1 回あたり、約 10 KB の README で約 1 ms、約 64 KB で約 6 ms。30 プロジェクトで各 10 KB と仮定すると、3 秒ごとに約 30 ms。",
+      "impact": "ローカルディスクでは負荷は小さい。ただし、応答の遅いネットワーク上のフォルダーが 1 つでもあると、その読み取りを待つ間はロックが解放されず、全プロジェクトの更新とステータスの保存が待たされる(コードからの推定で、再現はしていない)。",
+      "recommendation": "Dashboard に、パスごとの結果をファイルの更新時刻とサイズ付きで保持し、変わったときだけ読み直す。社内規約の TTL は API 応答のキャッシュが対象だが、保持期間も決めておくと安全。または、説明を使う表示でだけ読む。",
+      "confidence": 0.75,
+      "blocking": false,
+      "pre_existing": false
+    },
+    {
+      "id": "ARC-005",
+      "severity": "low",
+      "category": "error-handling",
+      "file": "agent_dashboard/about.py",
+      "line": 132,
+      "title": "開けないフォルダー 1 つにつき、同じ原因の警告が 6 件出る",
+      "description": "read_about は候補のファイルごとに例外を捕まえて警告を足す。フォルダー自体に権限がない場合も次の候補へ進むため、存在するか分からないファイルの分まで警告になる。",
+      "evidence": "FileNotFoundError と NotADirectoryError 以外の OSError は `warnings.append(unreadable(folder / name, error))` の後に continue する。権限を 0 にしたフォルダーで read_about を実行すると、警告は 6 件だった。app.js の drawMessages は全警告を \" / \" でつないで 1 つの欄に出す。",
+      "impact": "権限のないプロジェクトが 1 つあるだけで、画面と標準エラー出力に 6 件の警告が更新のたびに並び、ほかの警告やエラーが埋もれる。",
+      "recommendation": "フォルダーを開けないことを最初に判定し、フォルダーの警告 1 件だけを出して終える。",
+      "confidence": 0.9,
+      "blocking": false,
+      "pre_existing": false
+    }
+  ]
+}
