@@ -6,6 +6,11 @@ const AGENTS_SHOWN = 3;
 const SESSIONS_SHOWN = 3;
 const WORKS_SHOWN = 5;
 const HIGH_CONTEXT = 0.8;
+const ORDER_KEY = "asd-order";
+const DRAG_START_PX = 6; // これより短い動きは、ただのクリックとみなす
+const SCROLL_EDGE_PX = 70;
+const SCROLL_STEP_PX = 14;
+const SCROLL_INTENT_PX = 24;
 const ICONS = {
   needs_input: "!", working: "▶", review: "◆", idle: "○",
   done: "✓", stopped: "■", archived: "▣", interrupted: "■",
@@ -23,6 +28,7 @@ const view = {
   opened: new Map(), // 利用者が開閉したものだけを覚え、ほかは状態に合わせる
   expanded: new Set(), // 「ほか n 件」を開いた一覧
   pressing: false,
+  drag: null, // 移動中のカード
   request: 0,
   drawn: "",
 };
@@ -71,10 +77,107 @@ const shownSessions = (project) => project.sessions.filter(
   (s) => s.state !== "archived" || byId("show-archived").checked,
 );
 
+function savedOrder() {
+  try {
+    const paths = JSON.parse(localStorage.getItem(ORDER_KEY));
+    return Array.isArray(paths) ? paths : [];
+  } catch {
+    return []; // 壊れた値は、並べ替えていないものとして扱う
+  }
+}
+
+// 並べ替えた後に増えたプロジェクトは、気づけるように先頭へ出す。
+function orderedProjects() {
+  const position = new Map(savedOrder().map((path, index) => [path, index]));
+  const place = (project) => position.get(project.path) ?? -1;
+  return [...view.data.projects].sort((a, b) => place(a) - place(b));
+}
+
+// 移動先のカードがある位置に入れる。絞り込みで隠れているカードの順番は保つ。
+function moveProject(path, target) {
+  const paths = orderedProjects().map((project) => project.path);
+  const from = paths.indexOf(path);
+  const to = paths.indexOf(target);
+  if (from < 0 || to < 0 || from === to) return;
+  paths.splice(from, 1);
+  paths.splice(to, 0, path);
+  // フォルダーが一時的に見えないプロジェクトの順番も捨てない。
+  const missing = savedOrder().filter((saved) => !paths.includes(saved));
+  localStorage.setItem(ORDER_KEY, JSON.stringify([...paths, ...missing]));
+  draw();
+}
+
+function moveByKey(event, path) {
+  const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const projects = shownProjects();
+  const target = projects[projects.findIndex((project) => project.path === path) + step];
+  if (!target) return;
+  moveProject(path, target.path);
+  view.cards.get(path).root.scrollIntoView({ block: "nearest" });
+}
+
+function startDrag(event, path) {
+  const onHandle = event.target.closest(".handle");
+  // 指で見出しに触れたときは、画面のスクロールを優先する。
+  if (event.button !== 0 || view.drag || (!onHandle && (event.pointerType !== "mouse" || event.target.closest("select, .path")))) return;
+  const { root } = view.cards.get(path);
+  view.drag = { path, root, x: event.clientX, y: event.clientY, scrollY, at: event, target: null, moving: false };
+  event.currentTarget.setPointerCapture(event.pointerId);
+}
+
+function dragTo(event) {
+  const { drag } = view;
+  if (!drag) return;
+  drag.at = event;
+  if (drag.moving || Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < DRAG_START_PX) return;
+  drag.moving = true;
+  drag.root.classList.add("dragging");
+  requestAnimationFrame(followPointer);
+}
+
+// 端の近くでつかんで横へ運ぶときに流れないよう、つかんだ位置からその端へ動いたときだけ送る。
+function edgeDirection(startY, y, height) {
+  const top = Math.min(SCROLL_EDGE_PX, Math.max(startY - SCROLL_INTENT_PX, 8));
+  const bottom = Math.max(height - SCROLL_EDGE_PX, Math.min(startY + SCROLL_INTENT_PX, height - 8));
+  if (y < top) return -1;
+  return y > bottom ? 1 : 0;
+}
+
+// 画面の端では指やマウスが止まっていてもスクロールを続けるため、描画のたびに位置を合わせる。
+function followPointer() {
+  const { drag } = view;
+  if (!drag?.moving) return;
+  const { clientX, clientY } = drag.at;
+  scrollBy(0, edgeDirection(drag.y, clientY, innerHeight) * SCROLL_STEP_PX);
+  drag.root.style.translate = `${clientX - drag.x}px ${clientY - drag.y + scrollY - drag.scrollY}px`;
+  const under = document.elementFromPoint(clientX, clientY)?.closest(".project");
+  if (under !== drag.target) {
+    drag.target?.classList.remove("drop-target");
+    under?.classList.add("drop-target");
+    drag.target = under;
+  }
+  requestAnimationFrame(followPointer);
+}
+
+function endDrag(isDropped) {
+  const { drag } = view;
+  if (!drag) return;
+  view.drag = null;
+  drag.root.classList.remove("dragging");
+  drag.root.style.translate = "";
+  drag.target?.classList.remove("drop-target");
+  const target = [...view.cards].find(([, card]) => card.root === drag.target);
+  if (!isDropped || !target) return;
+  view.pressing = false; // 離した後なので、待たずに描き直せる
+  moveProject(drag.path, target[0]);
+}
+
 function shownProjects() {
   const query = byId("search").value.trim().toLowerCase();
   const status = byId("status-filter").value;
-  return view.data.projects.filter((p) =>
+  return orderedProjects().filter((p) =>
     (shownSessions(p).length || !p.status_automatic)
     && [p.name, ...shownSessions(p).map(titleOf)].some((text) => text.toLowerCase().includes(query))
     && (!status || p.status === status));
@@ -87,8 +190,13 @@ function reveal(project, session) {
     byId("search").value = "";
     byId("status-filter").value = "";
   }
+  view.pressing = false; // クリックの処理中なので、待たずに描き直し、移動先の位置を測る
   draw();
-  view.cards.get(project.path)?.root.scrollIntoView({ block: "start" });
+  const card = view.cards.get(project.path);
+  if (!card) return;
+  card.root.scrollIntoView({ block: "start" });
+  const summary = card.body.querySelector(`[data-key="${CSS.escape(`session:${session.id}`)}"]`);
+  card.body.scrollTop = summary?.parentNode.offsetTop ?? 0;
 }
 
 function moreButton(key, hidden) {
@@ -282,9 +390,19 @@ function createCard(path) {
     overview: h("div", { class: "overview" }),
     sessions: h("div"),
   };
+  card.handle = h("button", {
+    type: "button", class: "handle", "data-key": `move:${path}`, title: t("move.hint"),
+    onkeydown: (event) => moveByKey(event, path),
+  });
+  card.body = h("div", { class: "card-body" }, card.overview, card.sessions);
   card.root = h("article", { class: "project" },
-    h("header", {}, h("div", {}, card.name, pathLine(path), card.activity), card.status),
-    card.overview, card.sessions);
+    h("header", {
+      onpointerdown: (event) => startDrag(event, path),
+      onpointermove: dragTo,
+      onpointerup: () => endDrag(true),
+      onpointercancel: () => endDrag(false),
+    }, card.handle, h("div", {}, card.name, pathLine(path), card.activity), card.status),
+    card.body);
   return card;
 }
 
@@ -330,16 +448,23 @@ const isChoosing = () => document.activeElement?.closest("#projects select");
 function drawProjects() {
   const grid = byId("projects");
   const projects = shownProjects();
-  const roots = projects.map((project) => {
+  const roots = projects.map((project, index) => {
     if (!view.cards.has(project.path)) view.cards.set(project.path, createCard(project.path));
     const card = view.cards.get(project.path);
     updateCard(card, project);
+    card.handle.setAttribute("aria-label", t("move.label", { name: project.name, n: index + 1, total: projects.length }));
     return card.root;
   });
   // カードを動かすと開いているドロップダウンが閉じるため、操作中は並べ替えない。
   const sameCards = roots.length === grid.children.length && roots.every((r) => r.parentNode === grid);
   const sameOrder = sameCards && roots.every((r, index) => r === grid.children[index]);
-  if (!sameOrder && !(isChoosing() && sameCards)) grid.replaceChildren(...roots);
+  if (!sameOrder && !(isChoosing() && sameCards)) {
+    // カードを置き直すと、カード内のスクロール位置が先頭に戻る。
+    const cards = [...view.cards.values()].map((card) => [card.body, card.body.scrollTop]);
+    grid.replaceChildren(...roots);
+    for (const [body, top] of cards) body.scrollTop = top;
+  }
+  byId("reset-order").hidden = !savedOrder().length;
   byId("no-projects").hidden = projects.length > 0;
 }
 
@@ -402,7 +527,7 @@ async function refresh() {
     const data = await call("/api/dashboard");
     if (request !== view.request) return; // ステータス変更より前の古い結果
     const isOutdated = view.data && view.data.page_version !== data.page_version;
-    if (isOutdated && !view.pending.size && !isChoosing()) {
+    if (isOutdated && !view.pending.size && !view.drag && !isChoosing()) {
       location.reload();
       return;
     }
@@ -502,6 +627,12 @@ systemDark.addEventListener("change", () => {
 });
 drawPreferences();
 translatePage();
+byId("reset-order").addEventListener("click", () => {
+  localStorage.removeItem(ORDER_KEY);
+  view.pressing = false; // クリックの処理中なので、待たずに描き直せる
+  draw();
+});
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") endDrag(false); });
 for (const id of ["search", "status-filter", "show-archived"]) byId(id).addEventListener("input", draw);
 document.addEventListener("pointerdown", () => { view.pressing = true; });
 for (const name of ["pointerup", "pointercancel"]) {
