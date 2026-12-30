@@ -1,0 +1,14 @@
+# systemd のユーザーサービス。使い方は README の「常駐させる (Linux)」を参照。
+[Unit]
+Description=Agent Session Dashboard
+
+[Service]
+# 別の場所に置いた場合は、この行だけを変える。%h はホームフォルダー。
+WorkingDirectory=%h/AgentSessionDashboard
+ExecStart=/usr/bin/env python3 asd web --port 8765
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

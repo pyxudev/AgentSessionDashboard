@@ -33,6 +33,24 @@ Python 3.11 以降の標準ライブラリだけで動きます。外部への�
 - 起動時に使用中のポートを調べ、8765〜8864 から空きを選びます。`--port 9000` のように固定もできます。
 - 接続できるのは同じ PC だけです。ログイン機能はないため、共用 PC ではほかの利用者からも見えます。
 
+### 常駐させる (Linux)
+
+systemd のユーザーサービスとして動かすと、ログイン時に自動で起動し、異常終了しても 30 秒後に起動し直します。管理者権限は不要です。
+`deploy/asd-web.service` は、このフォルダーが `~/AgentSessionDashboard` にある前提です。違う場合は `WorkingDirectory` を変えてください。
+
+```bash
+systemctl --user enable --now ~/AgentSessionDashboard/deploy/asd-web.service  # 登録して起動
+systemctl --user status asd-web          # 状態
+journalctl --user -u asd-web -n 50       # ログ
+systemctl --user restart asd-web         # Python のコードを変えた後
+systemctl --user disable --now asd-web   # 停止して登録を解除
+```
+
+- URL は http://127.0.0.1:8765/ に固定です。ポートが使用中なら、空くまで 30 秒ごとに起動を試します。
+- 登録はこのフォルダーの設定ファイルへのリンクです。フォルダーを移すときは、先に登録を解除してください。
+- `Failed to connect to user scope bus` と出る端末では、先に `export XDG_RUNTIME_DIR=/run/user/$(id -u)` を実行してください。
+- シェルで設定した環境変数は引き継がれません。必要なら `systemctl --user edit asd-web` で `[Service]` に `Environment=名前=値` を追加します。
+
 ## プロジェクトのステータス
 
 手動で選ぶまでは、会話の記録から自動で判定します。上から順に、最初に当てはまるものになります。
