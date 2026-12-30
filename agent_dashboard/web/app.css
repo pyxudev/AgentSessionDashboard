@@ -168,11 +168,35 @@ select:hover { border-color: var(--accent); }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 
 .projects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
-.project { padding: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; scroll-margin-top: 12px; }
-.project > header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
+/* 高さは内容によらず一定にし、入りきらない分はカードの中でスクロールする。 */
+.project {
+  display: flex; flex-direction: column; height: clamp(420px, 80vh, 680px); padding: 20px 0 0 20px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; scroll-margin-top: 12px;
+}
+.project > header {
+  display: flex; align-items: flex-start; gap: 12px; padding: 0 20px 14px 0;
+  cursor: grab; user-select: none;
+}
+.card-body {
+  position: relative; flex: 1; min-height: 0; padding: 0 12px 20px 0;
+  overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable; border-top: 1px solid var(--line);
+}
+.card-body > .overview { margin-top: 14px; }
+.handle {
+  flex: none; width: 24px; height: 28px; margin-left: -6px; padding: 2px 4px; border: 0; border-radius: 6px;
+  background: radial-gradient(circle, var(--muted) 1.6px, transparent 2px) 0 0 / 8px 8px content-box;
+  cursor: grab; touch-action: none;
+}
+.handle:hover { background-color: var(--inset); }
+.project.dragging {
+  position: relative; z-index: 2; opacity: .85; pointer-events: none;
+  box-shadow: 0 12px 36px rgb(0 0 0 / .35);
+}
+.project.drop-target { outline: 3px solid var(--accent); outline-offset: 3px; }
+:root:has(.dragging) { cursor: grabbing; user-select: none; }
 .project > header > div { flex: 1; min-width: 0; }
 .project h3 { font-size: 19px; line-height: 1.4; }
-.path { display: flex; margin-top: 2px; overflow: hidden; white-space: nowrap; }
+.path { user-select: text; cursor: text; display: flex; margin-top: 2px; overflow: hidden; white-space: nowrap; }
 .path .line { flex: 0 1 auto; min-width: 0; }
 .path .folder { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .project > header select { flex: none; font-weight: 600; }
@@ -232,9 +256,10 @@ select:hover { border-color: var(--accent); }
 @media (max-width: 800px) {
   body { padding: 16px; }
   .projects { grid-template-columns: minmax(0, 1fr); }
-  .project { padding: 16px; }
-  .project > header { flex-direction: column; gap: 10px; }
-  .project > header > div { width: 100%; }
+  .project { padding: 16px 0 0 16px; }
+  .project > header { flex-wrap: wrap; padding-right: 16px; }
+  .project > header > div { flex-basis: calc(100% - 40px); }
+  .project > header select { margin-left: 30px; }
   .tools { margin-left: 0; }
 }
 
